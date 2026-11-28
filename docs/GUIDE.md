@@ -37,6 +37,8 @@ dc secrets pull                 # state repo -> the project's .env (--force on a
 dc secrets set [--global] KEY=VALUE...
 dc secrets gh                   # project secrets + the global groups named in DC_GLOBAL
                                 # (e.g. DC_GLOBAL=drive modal kaggle) -> Actions secret DC_ENV
+dc key join                     # another machine of yours: asks one that has the key
+dc key add CODE                 # there: seals the key to the machine that showed CODE
 dc key rotate                   # new age key, every stored secret re-encrypted
 ```
 

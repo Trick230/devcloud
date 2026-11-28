@@ -62,8 +62,9 @@ git clone https://github.com/<owner>/devcloud && cd devcloud
 
 `dc setup` fetches the tools, signs in to GitHub, clones the state repo, sets up the age
 key and installs the Claude Code hooks (sync at start and end, team news on each prompt; other
-settings and hooks are kept, a replaced file keeps a `.bak`). The first machine creates the key; every other machine gets it once (`dc key` on a machine
-that has it, into `DC_AGE_KEY` or `.dc/age-key.txt`). Windows or Linux, x64 or ARM64.
+settings and hooks are kept, a replaced file keeps a `.bak`). The first machine creates the key. On every other machine, `dc setup` asks for it from one
+that has it: it shows a code, `dc key add CODE` there sends the key sealed to this machine
+and shows a code back, which this machine checks (`dc key join` does it again later). Windows or Linux, x64 or ARM64.
 
 ```console
 $ dc check

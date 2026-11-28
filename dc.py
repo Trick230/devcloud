@@ -12,6 +12,8 @@
   dc test                   unit tests
   dc key                    prints the age key (to copy to another machine or a cloud
                             environment's DC_AGE_KEY)
+  dc key join [CODE]        gets the age key from another machine of yours (codes both ways)
+  dc key add [CODE]         on a machine that has the key: sends it to the one that showed CODE
   dc key rotate             a new age key, every secret in the state repo re-encrypted to it
   dc key [rotate] --team ORG    the same for a team's key
 
@@ -80,7 +82,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from devcloud import account, claude, core, drive, gpu, run, secrets, session, team, web  # noqa: E402
+from devcloud import account, claude, core, device, drive, gpu, run, secrets, session, team, web  # noqa: E402
 from devcloud.core import Fail, say  # noqa: E402
 
 
@@ -132,6 +134,11 @@ def setup(ci: bool, in_web: bool = False, preps: list[str] | None = None) -> int
         broad = core.login()
     core.own_fork(lambda q: core.tty() and run._yes(q))
     core.ensure_state()   # the broad token can still create the state repo
+    if (core.tty() and not os.path.isfile(core.KEY) and os.path.isfile(core.recipients())
+            and not os.environ.get(core.INSTANCE.key_env)):
+        device.join()   # a second machine: the key comes from one that has it
+        if not os.path.isfile(core.KEY):
+            return 1
     core.ensure_key()
     if broad:   # now narrow it: only the repos devcloud uses
         say("the browser token reaches every repo of your account; a fine-grained one reaches "
@@ -239,6 +246,14 @@ def main(argv: list[str]) -> int:
                     raise Fail(f"this machine has not joined {org}")
                 core.use(core.Instance(org))
                 rest = rest[:i] + rest[i + 2:]
+            if rest[:1] in (["join"], ["add"]) and core.INSTANCE.team:
+                raise Fail("a team's key comes through `dc team join`")
+            if rest[:1] == ["join"]:
+                device.join(rest[1] if len(rest) > 1 else None)
+                return 0
+            if rest[:1] == ["add"]:
+                device.add(rest[1] if len(rest) > 1 else None)
+                return 0
             if rest[:1] == ["rotate"]:
                 n = len(core.rotate_key())
                 say(f"new age key in {core.KEY}, {n} file(s) re-encrypted and pushed. Update "

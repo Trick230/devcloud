@@ -875,6 +875,66 @@ class Instances(unittest.TestCase):
             with unittest.mock.patch.object(sys, "stdin", __import__("io").StringIO("nope")):
                 team.store_token("foreshock-grid")
 
+    def test_device(self):
+        # a second machine: request + code, the key sealed to it, the code back checked
+        from devcloud import device, team
+        g = lambda *a, cwd=None: subprocess.run(["git", "-c", "core.autocrlf=false", *a], cwd=cwd,
+                                                check=True, capture_output=True)
+        bare = os.path.join(self.tmp, "state.git")
+        g("init", "-q", "--bare", "-b", "main", bare)
+        dirs = {w: os.path.join(self.tmp, w) for w in ("old", "new")}
+        for d in dirs.values():
+            g("clone", "-q", bare, os.path.join(d, "state"))
+        old_key = os.path.join(dirs["old"], "age-key.txt")
+        core.run([core.tool("age-keygen"), "-o", old_key])
+        pub = core.out(core.run([core.tool("age-keygen"), "-y", old_key]))
+        st = os.path.join(dirs["old"], "state")
+        core.write(os.path.join(st, "recipients.txt"), pub.encode() + b"\n")
+        g("add", "recipients.txt", cwd=st)
+        g("-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "-m", "init", cwd=st)
+        g("push", "-q", "origin", "HEAD:main", cwd=st)
+        for d in dirs.values():
+            g("pull", "-q", "origin", "main", cwd=os.path.join(d, "state"))
+            g("branch", "-q", "--set-upstream-to=origin/main", cwd=os.path.join(d, "state"))
+        self.addCleanup(core.use, core.PERSONAL)
+        answer = {}
+
+        def run(who, fn, *a):
+            d = dirs[who]
+            ps = [unittest.mock.patch.object(core.PERSONAL, "state", os.path.join(d, "state")),
+                  unittest.mock.patch.object(core.PERSONAL, "key", os.path.join(d, "age-key.txt")),
+                  unittest.mock.patch.object(core, "DC", d),
+                  unittest.mock.patch.object(core, "ensure_state", core.pull_state),
+                  unittest.mock.patch.object(core, "tty", return_value=False),
+                  unittest.mock.patch.object(team, "_ask_code", lambda _p: answer.get("code"))]
+            for c in ps:
+                c.start()
+            try:
+                return fn(*a)
+            finally:
+                for c in reversed(ps):
+                    c.stop()
+                core.use(core.PERSONAL)
+        run("new", device.join)   # a request
+        tmp_pub = core.out(core.run([core.tool("age-keygen"), "-y", os.path.join(dirs["new"], "device-key.txt")]))
+        with self.assertRaisesRegex(core.Fail, "no request"):
+            run("old", device.add, team.key_code(pub))   # not the new machine's code
+        run("old", device.add, team.key_code(tmp_pub).upper())
+        with self.assertRaisesRegex(core.Fail, "does not match"):
+            answer["code"] = team.key_code(tmp_pub)   # a wrong code back: nothing kept, asked again
+            run("new", device.join)
+        self.assertFalse(os.path.exists(os.path.join(dirs["new"], "age-key.txt")))
+        bogus = os.path.join(dirs["old"], "state", "devices", "000000000000.pub")   # a copied request
+        core.write(bogus, tmp_pub.encode() + b"\n")
+        run("old", device.add, team.key_code(tmp_pub))
+        self.assertFalse(os.path.exists(bogus[:-4] + ".age"))   # sealed under the real id only
+        answer.clear()
+        run("new", device.join, team.key_code(pub))   # the code as an argument (no tty)
+        self.assertEqual(core.read(os.path.join(dirs["new"], "age-key.txt")).strip(),
+                         core.read(old_key).splitlines()[-1].strip())
+        self.assertFalse(os.path.exists(os.path.join(dirs["new"], "device-key.txt")))
+        self.assertEqual(os.listdir(os.path.join(dirs["new"], "state", "devices")), ["000000000000.pub"])
+
     def test_who_leave(self):
         from devcloud import team
         inst = self.join("foreshock-grid")

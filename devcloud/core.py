@@ -695,7 +695,18 @@ def lock_state(wait: float = 180, stale: float = 600) -> None:
                 raise Fail(f"the state repo is busy ({lock}; delete it if no dc is running)")
             time.sleep(0.5)
     _LOCKED.add(lock)
-    atexit.register(lambda: os.path.exists(lock) and os.remove(lock))
+    atexit.register(unlock_state, lock)
+
+
+def unlock_state(lock: str | None = None) -> None:
+    """Lets go of the state lock before a long wait (it is taken again by the next ensure_state)."""
+    lock = lock or INSTANCE.lock
+    if lock in _LOCKED:
+        _LOCKED.discard(lock)
+        try:
+            os.remove(lock)
+        except OSError:
+            pass
 
 
 def pull_state() -> None:
@@ -836,7 +847,8 @@ def ensure_key() -> None:
             commit_state("age recipient", ["recipients.txt"])
         return
     if have_rec:
-        raise Fail(f"no age key on this machine: copy {KEY} from another one (`dc key` prints it) "
+        raise Fail(f"no age key on this machine: `dc key join` gets it from another one of yours "
+                   f"(or copy {KEY} there, `dc key` prints it) "
                    f"or set {INSTANCE.key_env}")
     if INSTANCE.team:   # the team's key comes from `dc team init` or a member, never from here
         raise Fail(f"no key for the team {INSTANCE.team}: `dc team join {INSTANCE.team}`")
@@ -859,8 +871,8 @@ def rotate_key() -> list[str]:
     ensure_state()
     ensure_key()
     rels = [f for f in out(git("ls-files", "*.age", cwd=STATE)).splitlines()
-            if f and not f.startswith(("invites/", "requests/"))]
-    for f in out(git("ls-files", "invites", cwd=STATE)).splitlines():   # they hold the old key
+            if f and not f.startswith(("invites/", "requests/", "devices/"))]
+    for f in out(git("ls-files", "invites", "devices/*.age", cwd=STATE)).splitlines():   # the old key
         if f:
             os.remove(os.path.join(STATE, f))
     plain = {f: decrypt(read(os.path.join(STATE, f))) for f in rels}
@@ -888,7 +900,7 @@ def rotate_key() -> list[str]:
         os.chmod(KEY, 0o600)
     new_mac = mac_key(KEY)
     sigs = [s for s in (sign(f, new_mac) for f in vouched) if s]
-    inv = ["invites"] if os.path.isdir(os.path.join(STATE, "invites")) else []
+    inv = [d for d in ("invites", "devices") if os.path.isdir(os.path.join(STATE, d))]
     commit_state("age key rotated", ["recipients.txt", *rels, *sigs, *revouch(old_mac, new_mac), *inv])
     os.remove(old)
     return rels

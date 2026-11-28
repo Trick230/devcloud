@@ -328,10 +328,10 @@ def add(org: str | None, login: str | None, code: str | None) -> None:
         raise Fail(f"the code does not match {login}'s request: someone else may have written it. "
                    f"Ask {login} for the code `dc team join {org}` printed, and run join again")
     sealed = core.run([core.tool("age"), "-r", pub], input=core.read(inst.key)).stdout
+    team_pub = _pub(inst.key)   # this machine's key: recipients.txt may change in the push's pull
     core.write(os.path.join(inst.state, "invites", login + ".age"), sealed)
     os.remove(req)
     core.commit_state(f"team add {login}", ["invites", "requests"])
-    team_pub = core.only_recipient(core.recipient_keys())
     say(f"invited {login}. Tell them yourself: `dc team join {org} {key_code(team_pub)}`")
 
 
