@@ -47,6 +47,8 @@ def init(p: core.Project) -> None:
         msg = "Add the devcloud workflow" if new else "Update the devcloud workflow"
         core.run(["git", "-C", p.root, "commit", "-q", "-m", msg, "--", rel])
         say(f"committed {rel}")
+    if secrets.split(secrets._local(p.name, p))[0].strip():
+        secrets.push(p)   # the job's secrets come from the stored .env: a new or changed one goes up
     r = git("rev-parse", "-q", "--abbrev-ref", "@{u}")
     up = core.out(r) if r.returncode == 0 else ""
     ahead = core.out(git("rev-list", "--count", "@{u}..HEAD")) if up else ""

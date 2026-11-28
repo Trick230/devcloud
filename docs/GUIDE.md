@@ -19,7 +19,8 @@ web environment in detail. `dc help` lists every option.
 1. Fork devcloud, clone the fork, `./dc setup` (GitHub sign-in in the browser; creates the
    private `<you>/devcloud-state`, the age key and the Claude Code hooks; then it offers a
    fine-grained token for only the repos you pick, through a pre-filled GitHub page).
-2. In each project: `dc secrets push` (if it has a `.env`), then `dc init`; `dc run -- CMD` works.
+2. In each project: `dc init` (the workflow, its push, and the `.env` stored and set as the
+   Actions secret); `dc run -- CMD` works.
 3. Optional: `dc drive login` (Drive), `dc secrets set --global MODAL_TOKEN_ID=.. MODAL_TOKEN_SECRET=..`
    or `KAGGLE_USERNAME=.. KAGGLE_KEY=..` (GPU), `dc web-env` (Claude Code web), `dc team join ORG`.
 
@@ -62,8 +63,8 @@ dc report                       # the project's last web-session boot report
 ### CPU jobs on GitHub Actions
 
 ```sh
-dc init                         # writes and commits .github/workflows/dc.yml, asks to push,
-                                # then sets the Actions secret (dc secrets gh)
+dc init                         # writes and commits .github/workflows/dc.yml, stores the .env
+                                # (dc secrets push), asks to push, sets the Actions secret (dc secrets gh)
 dc run -- ./lls test all
 dc run --in refs:in --out out:results -- ./lls batch in out
 dc run --each "./lls test pal" "./lls test tempo"
