@@ -326,7 +326,7 @@ def gh_env(state: bool = False) -> dict:
     (DC_GH_STATE_TOKEN), so DC_GH_TOKEN there needs no Contents write on any repo."""
     env = dict(os.environ, GH_CONFIG_DIR=os.path.join(DC, "gh"), GH_PROMPT_DISABLED="1",
                NO_COLOR="1", GIT_TERMINAL_PROMPT="0")
-    t = (os.environ.get("DC_GH_STATE_TOKEN") if state else None) or gh_token()
+    t = (os.environ.get(INSTANCE.token_env) if state else None) or gh_token()
     if t:
         env["GH_TOKEN"] = t
     return env
@@ -379,7 +379,110 @@ def owner() -> str:
 
 
 def state_repo() -> str:
-    return f"{owner()}/devcloud-state"
+    return INSTANCE.repo if INSTANCE.team else f"{owner()}/devcloud-state"
+
+
+# ---------------------------------------------------------------- state instances
+
+# A project's state lives in one instance: the personal one (.dc/state, .dc/age-key.txt, the
+# default) or a team's (<org>/devcloud-state in .dc/teams/<org>/, with the team's own key),
+# named by the project's versioned .devcloud.json and confirmed by a local binding that only
+# `dc team bind` writes: a .devcloud.json a pull brings in cannot move a project by itself.
+TEAMS = os.path.join(DC, "teams")
+PROJECT_FILE = ".devcloud.json"
+ORG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")   # a GitHub login
+
+
+class Instance:
+    def __init__(self, team: str | None = None, base: str | None = None):
+        self.team = team              # the organisation, None for the personal instance
+        d = base or (os.path.join(TEAMS, team) if team else DC)
+        self.dir = d
+        self.state = os.path.join(d, "state")
+        self.key = os.path.join(d, "age-key.txt")
+        self.sync = os.path.join(d, "sync.json") if team else SYNC
+        self.lock = os.path.join(d, "state.lock")
+        self.repo = f"{team}/devcloud-state" if team else ""
+        # the environment variables that stand in for the key file and the state repo's token
+        suffix = "_" + team.upper().replace("-", "_") if team else ""
+        self.key_env = f"DC_TEAM_KEY{suffix}" if team else "DC_AGE_KEY"
+        self.token_env = f"DC_GH_STATE_TOKEN{suffix}"
+
+    def bound(self) -> list[str]:
+        """The repos (owner/name, lower case) `dc team bind` tied to this team on this machine."""
+        try:
+            return [r.lower() for r in json.loads(read(os.path.join(self.dir, "bound.json")))]
+        except (OSError, ValueError, TypeError, AttributeError):
+            return []
+
+    def bind(self, repo: str) -> None:
+        repos = sorted(set(self.bound()) | {repo.lower()})
+        write(os.path.join(self.dir, "bound.json"), json.dumps(repos, indent=1).encode())
+
+
+PERSONAL = Instance()
+INSTANCE = PERSONAL
+
+
+def check_org(org: str) -> str:
+    if not ORG_RE.match(org or ""):
+        raise Fail(f"{org!r} is not a GitHub organisation name")
+    return org
+
+
+def joined() -> list[Instance]:
+    """The team instances this machine joined (their state repo is cloned here)."""
+    try:
+        names = sorted(os.listdir(TEAMS))
+    except OSError:
+        return []
+    return [Instance(n) for n in names if ORG_RE.match(n) and os.path.isdir(os.path.join(TEAMS, n, "state"))]
+
+
+def declared_team(root: str) -> str | None:
+    """The team a project's .devcloud.json names ({"state": "<org>/devcloud-state"}), None
+    without the file; Fail on anything else in it."""
+    path = os.path.join(root, PROJECT_FILE)
+    if not os.path.isfile(path):
+        return None
+    try:
+        state = json.loads(read(path)).get("state")
+    except (OSError, ValueError, AttributeError):
+        raise Fail(f"{path}: not a JSON object") from None
+    org, _, name = state.partition("/") if isinstance(state, str) else ("", "", "")
+    if name != "devcloud-state" or not ORG_RE.match(org):
+        raise Fail(f'{path}: "state" must be "<org>/devcloud-state" (it is {state!r})')
+    return org
+
+
+def instance_for(p: "Project | None") -> Instance:
+    """The project's state instance. No .devcloud.json: personal, unless a team bound the repo
+    here (then the file was removed: stop rather than sync its memory into the personal state).
+    With one: that team, which this machine must have joined and bound the repo to."""
+    if p is None:
+        return PERSONAL
+    org = declared_team(p.root)
+    repo = (p.repo or "").lower()
+    if org is None:
+        teams = [i.team for i in joined() if repo and repo in i.bound()]
+        if teams:
+            raise Fail(f"{p.name} is bound to the team {teams[0]} here but has no {PROJECT_FILE}: "
+                       f"restore it, or `dc team unbind {teams[0]}` to make it personal again")
+        return PERSONAL
+    inst = Instance(org)
+    if not os.path.isdir(os.path.join(inst.state, ".git")):
+        raise Fail(f"{p.name}'s {PROJECT_FILE} names the team {org}, which this machine has not "
+                   f"joined (`dc team join {org}`, if you are a member)")
+    if not repo or repo not in inst.bound():
+        raise Fail(f"{p.name}'s {PROJECT_FILE} names the team {org}, but it is not bound here: "
+                   f"if that is right, `dc team bind {org}` in the project")
+    return inst
+
+
+def use(inst: Instance) -> None:
+    """Points the state paths of this process (STATE, KEY, SYNC) at an instance."""
+    global INSTANCE, STATE, KEY, SYNC
+    INSTANCE, STATE, KEY, SYNC = inst, inst.state, inst.key, inst.sync
 
 
 # ---------------------------------------------------------------- state repo
@@ -392,7 +495,7 @@ configuration and memory), `projects.json`. Written by `dc`; do not edit by hand
 """
 
 
-_LOCKED = False
+_LOCKED: set[str] = set()   # the instances' lock files this process holds
 
 
 def _alive(pid_text: bytes) -> bool:
@@ -424,13 +527,12 @@ def lock_state(wait: float = 180, stale: float = 600) -> None:
     """One dc process at a time on the state repo, held until exit: two at once (a hook's
     `dc report push` and the Stop hook's `dc claude push`) run `git pull --rebase` together and
     break it on the shared FETCH_HEAD ("Cannot rebase onto multiple branches")."""
-    global _LOCKED
-    if _LOCKED:
+    lock = INSTANCE.lock
+    if lock in _LOCKED:
         return
     import atexit
     import time
-    lock = os.path.join(DC, "state.lock")
-    os.makedirs(DC, exist_ok=True)
+    os.makedirs(INSTANCE.dir, exist_ok=True)
     end = time.time() + wait
     while True:
         try:
@@ -448,7 +550,7 @@ def lock_state(wait: float = 180, stale: float = 600) -> None:
             if time.time() > end:
                 raise Fail(f"the state repo is busy ({lock}; delete it if no dc is running)")
             time.sleep(0.5)
-    _LOCKED = True
+    _LOCKED.add(lock)
     atexit.register(lambda: os.path.exists(lock) and os.remove(lock))
 
 
@@ -476,6 +578,9 @@ def ensure_state() -> None:
         raise Fail("no GitHub token: set DC_GH_TOKEN or run dc setup")
     repo = state_repo()
     url = f"{GH}/{repo}.git"
+    if INSTANCE.team:   # a team's state repo is made by `dc team init`, never on the way
+        git("clone", "-q", url, STATE)
+        return
     if git("ls-remote", "-q", url, "HEAD", check=False).returncode != 0:
         # create only when GitHub says it does not exist: a web sandbox's proxy also refuses
         # repos the session was not given (HTTP 403), and that must not look like "missing"
@@ -488,7 +593,7 @@ def ensure_state() -> None:
         gh("repo", "create", repo, "--private", "--description", "devcloud private state")
     git("clone", "-q", url, STATE)
     if not os.path.isfile(os.path.join(STATE, "README.md")):
-        write(os.path.join(STATE, "README.md"), STATE_README % owner().encode())
+        write(os.path.join(STATE, "README.md"), STATE_README % owner().encode())   # personal only
         git("checkout", "-q", "-B", "main", cwd=STATE)
         commit_state("init", ["README.md"])
 
@@ -568,7 +673,7 @@ def only_recipient(keys: list[str], pub: str | None = None) -> str:
 
 
 def ensure_key() -> None:
-    env_key = os.environ.get("DC_AGE_KEY", "").strip()
+    env_key = os.environ.get(INSTANCE.key_env, "").strip()
     have_rec = os.path.isfile(recipients())
     if env_key and (not os.path.isfile(KEY) or env_key not in read(KEY).decode()):
         # the environment replaces a key file only when the state repo takes its key (a restored
@@ -586,7 +691,9 @@ def ensure_key() -> None:
         return
     if have_rec:
         raise Fail(f"no age key on this machine: copy {KEY} from another one (`dc key` prints it) "
-                   "or set DC_AGE_KEY")
+                   f"or set {INSTANCE.key_env}")
+    if INSTANCE.team:   # the team's key comes from `dc team init` or a member, never from here
+        raise Fail(f"no key for the team {INSTANCE.team}: `dc team join {INSTANCE.team}`")
     say(f"new age key in {KEY}: keep a copy somewhere safe (`dc key` prints it)")
     os.makedirs(DC, exist_ok=True)
     restrict(DC)                 # the new key inherits this user's ACL from the first byte
@@ -601,15 +708,15 @@ def rotate_key() -> list[str]:
     """A new age key: every .age file of the state repo decrypted with the old one (all before
     anything changes), re-encrypted to the new one, recipients.txt replaced, one commit. The old
     key stays as age-key.old.txt until the push went through. Returns the re-encrypted paths."""
-    if os.environ.get("DC_AGE_KEY") or EPHEMERAL:
-        raise Fail("rotate on a lasting machine with the key file (not where DC_AGE_KEY sets it)")
+    if os.environ.get(INSTANCE.key_env) or EPHEMERAL:
+        raise Fail(f"rotate on a lasting machine with the key file (not where {INSTANCE.key_env} sets it)")
     ensure_state()
     ensure_key()
     rels = [f for f in out(git("ls-files", "*.age", cwd=STATE)).splitlines() if f]
     plain = {f: decrypt(read(os.path.join(STATE, f))) for f in rels}
     old_mac = mac_key()
     vouched = [f for f in out(git("ls-files", cwd=STATE)).splitlines() if f and signed(f, old_mac)]
-    new, old = KEY + ".new", os.path.join(DC, "age-key.old.txt")
+    new, old = KEY + ".new", os.path.join(INSTANCE.dir, "age-key.old.txt")
     if os.path.exists(new) or os.path.exists(old):
         raise Fail(f"{new} or {old} left by an unfinished rotation: check which key opens the "
                    "state repo's files before removing either")

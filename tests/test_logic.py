@@ -502,5 +502,75 @@ class Session(unittest.TestCase):
             self.assertEqual(session.web_commits(w), [])                        # no start mark: nothing
 
 
+class Instances(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.proj = os.path.join(self.tmp, "proj")
+        os.makedirs(self.proj)
+        self.p = core.Project(self.proj, "fg", "foreshock-grid/Foreshock-Grid")
+        patch = unittest.mock.patch.object(core, "TEAMS", os.path.join(self.tmp, "teams"))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def declare(self, text):
+        with open(os.path.join(self.proj, core.PROJECT_FILE), "w") as f:
+            f.write(text)
+
+    def join(self, org):
+        os.makedirs(os.path.join(core.TEAMS, org, "state", ".git"))
+        return core.Instance(org)
+
+    def test_personal(self):
+        # no .devcloud.json, no project: the personal instance, its paths as before
+        self.assertIs(core.instance_for(self.p), core.PERSONAL)
+        self.assertIs(core.instance_for(None), core.PERSONAL)
+        self.assertEqual((core.PERSONAL.state, core.PERSONAL.key), (core.STATE, core.KEY))
+        self.assertEqual(core.PERSONAL.key_env, "DC_AGE_KEY")
+        self.assertEqual(core.PERSONAL.token_env, "DC_GH_STATE_TOKEN")
+        with unittest.mock.patch.object(core, "owner", return_value="me"):
+            self.assertEqual(core.state_repo(), "me/devcloud-state")
+
+    def test_team(self):
+        self.declare('{"state": "foreshock-grid/devcloud-state"}')
+        with self.assertRaisesRegex(core.Fail, "not joined"):    # never joins by itself
+            core.instance_for(self.p)
+        inst = self.join("foreshock-grid")
+        with self.assertRaisesRegex(core.Fail, "not bound"):     # a pulled file alone is not enough
+            core.instance_for(self.p)
+        inst.bind("Foreshock-Grid/foreshock-grid")
+        got = core.instance_for(self.p)
+        self.assertEqual((got.team, got.repo), ("foreshock-grid", "foreshock-grid/devcloud-state"))
+        self.assertEqual(got.state, os.path.join(core.TEAMS, "foreshock-grid", "state"))
+        self.assertEqual((got.key_env, got.token_env),
+                         ("DC_TEAM_KEY_FORESHOCK_GRID", "DC_GH_STATE_TOKEN_FORESHOCK_GRID"))
+        os.remove(os.path.join(self.proj, core.PROJECT_FILE))  # removed while bound: stop
+        with self.assertRaisesRegex(core.Fail, "bound to the team"):
+            core.instance_for(self.p)
+
+    def test_bad_file(self):
+        for text in ("[]", "nope", '{"state": "x/other"}', '{"state": "../x/devcloud-state"}', '{}'):
+            self.declare(text)
+            with self.assertRaises(core.Fail):
+                core.instance_for(self.p)
+
+    def test_use(self):
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        try:
+            inst = core.Instance("foreshock-grid")
+            core.use(inst)
+            self.assertEqual((core.STATE, core.KEY, core.SYNC), (inst.state, inst.key, inst.sync))
+            self.assertEqual(core.state_repo(), "foreshock-grid/devcloud-state")
+            self.assertEqual(core.recipients(), os.path.join(inst.state, "recipients.txt"))
+            core.use(core.PERSONAL)
+            self.assertEqual(core.STATE, saved[1])
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
+
+
 if __name__ == "__main__":
     unittest.main()
