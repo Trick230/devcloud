@@ -203,22 +203,23 @@ class Claude(unittest.TestCase):
                 personal, team = claude.pairs([p]), claude.pairs([p], team=True)
             self.assertIn("claude/global/claude/CLAUDE.md", personal)
             self.assertIn("claude/projects/P/CLAUDE.local.md", personal)
-            self.assertEqual(sorted(team), ["claude/memory/P/MEMORY.md", "claude/projects/P/.agents/notes.md",
-                                            "claude/projects/P/.claude/agents/a.md"])
+            self.assertEqual(sorted(team), ["claude/memory/P/MEMORY.md"])
         finally:
             import shutil
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_team_allowed(self):
         # what a teammate stored that runs code is never written here, signed or not (test 3)
-        for ok in ("claude/memory/P/MEMORY.md", "claude/projects/P/.claude/agents/a.md",
-                   "claude/projects/P/.agents/x.md"):
+        for ok in ("claude/memory/P/MEMORY.md", "claude/memory/P/topic/notes.md"):
             self.assertTrue(claude.allowed(ok.split("/"), team=True), ok)
         for bad in ("claude/global/claude/CLAUDE.md", "claude/global/claude/tools/dc-hook.sh",
                     "claude/os/windows/claude/settings.json", "claude/projects/P/CLAUDE.md",
                     "claude/projects/P/CLAUDE.local.md", "claude/projects/P/.claude/settings.json",
                     "claude/projects/P/.claude/settings.local.json", "claude/projects/P/.claude/hooks/x.sh",
-                    "claude/projects/P/.claude/tools/x.py", "claude/memory/P/hooks/x.sh"):
+                    "claude/projects/P/.claude/tools/x.py", "claude/memory/P/hooks/x.sh",
+                    "claude/projects/P/.claude/agents/a.md", "claude/projects/P/.claude/skills/s/SKILL.md",
+                    "claude/projects/P/.claude/commands/c.md", "claude/projects/P/.agents/x.md",
+                    "claude/memory/P/skills/s/SKILL.md"):
             self.assertFalse(claude.allowed(bad.split("/"), team=True), bad)
         projects = {"P": core.Project("/r", "P", None)}
         with unittest.mock.patch.object(claude, "_tracked", return_value=frozenset()):
@@ -275,7 +276,9 @@ class Claude(unittest.TestCase):
 
     def test_runs_code(self):
         for rel in ("claude/global/claude/settings.json", "claude/global/claude/tools/dc-hook.sh",
-                    "claude/projects/P/.claude/hooks/x.py"):
+                    "claude/projects/P/.claude/hooks/x.py", "claude/global/claude/statusline-command.sh",
+                    "claude/projects/P/.claude/skills/s/SKILL.md", "claude/projects/P/.claude/commands/c.md",
+                    "claude/global/claude/agents/a.md", "claude/projects/P/.claude/plugins/p/x.json"):
             self.assertTrue(claude.runs_code(rel), rel)
         self.assertFalse(claude.runs_code("claude/global/claude/CLAUDE.md"))
         self.assertFalse(claude.runs_code("claude/projects/P/memory/state.md"))

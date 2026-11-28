@@ -146,10 +146,12 @@ dc key rotate --team ORG       # a new team key, after a member leaves (members 
   `dc team join` prints a link to a pre-filled token page (choose the team's repositories
   there).
 - **What is shared.** The project's `.env` (`dc secrets`), its Drive manifest, the team's global
-  secrets and the project's Claude memory and unversioned `.claude/` and `.agents/` files.
+  secrets and the project's Claude memory.
   Writing the team's global secrets needs `--team` (`dc secrets set --global --team`,
-  `dc drive login --team` for the shared Drive remote). Never shared: `~/.claude`,
-  `settings*.json`, `CLAUDE.local.md`, anything that runs code, personal secrets.
+  `dc drive login --team` for the shared Drive remote). Never shared: `~/.claude`, the
+  project's unversioned `.claude/` and `.agents/` (skills, commands and agents run commands or
+  grant tools: commit them to the repo, where they are reviewed), `CLAUDE.local.md`, personal
+  secrets.
 - **Live notes.** In a team project, each agent keeps `now-<login>.md` in the project's memory
   current (topic, decisions, where it stopped). Before each of your messages, the
   UserPromptSubmit hook (`dc session prompt`, at most every 30 seconds) pulls the team's state

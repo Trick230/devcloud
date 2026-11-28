@@ -18,8 +18,8 @@ Files that run code (settings.json, tools, hooks) are applied only when a machin
 age key stored them (state signed.json): a GitHub token alone cannot plant a hook.
 
 A project bound to a team (core.instance_for) syncs into the team's state instead, and only its
-memory and the unversioned .claude/ and .agents/ files: never ~/.claude, settings*.json,
-CLAUDE.local.md or anything that runs code (a teammate could otherwise plant a hook), in
+memory: never ~/.claude, settings, CLAUDE.local.md or the project's .claude/ and .agents/
+(skills, commands and agents run commands or grant tools: a teammate could plant one), in
 either direction.
 """
 from __future__ import annotations
@@ -64,17 +64,10 @@ def _tracked(root: str) -> frozenset[str]:
     return frozenset(r.stdout.decode(errors="replace").split("\0")) if r.returncode == 0 else frozenset()
 
 
-TEAM_SKIP = re.compile(r"(^|/)settings[^/]*\.json$|(^|/)CLAUDE\.local\.md$")
-
-
 def team_ok(rel: str) -> bool:
-    """A file a team instance may hold: a project's memory, or its unversioned .claude/ and
-    .agents/ files that neither hold settings nor run code."""
+    """A file a team instance may hold: a project's memory, nothing that runs code."""
     parts = rel.split("/")
-    if parts[:2] == ["claude", "memory"] and len(parts) > 3:
-        return not runs_code(rel)
-    return (parts[:2] == ["claude", "projects"] and len(parts) > 4 and parts[3] in PROJECT_DIRS
-            and not TEAM_SKIP.search(rel) and not runs_code(rel))
+    return parts[:2] == ["claude", "memory"] and len(parts) > 3 and not runs_code(rel)
 
 
 def pairs(projects: list[core.Project], team: bool = False) -> dict[str, str]:
@@ -377,6 +370,10 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
     return got
 
 
+CODE_DIRS = ("tools", "hooks", "skills", "commands", "agents", "plugins")   # run commands or grant tools
+
+
 def runs_code(rel: str) -> bool:
-    name = rel.rsplit("/", 1)[-1]
-    return name == "settings.json" or "/tools/" in rel or "/hooks/" in rel
+    parts = rel.split("/")
+    return (parts[-1] in ("settings.json", "statusline-command.sh")
+            or any(d in parts[:-1] for d in CODE_DIRS))

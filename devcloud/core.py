@@ -388,7 +388,8 @@ def git(*args: str, cwd: str | None = None, capture: bool = True, check: bool = 
     state = cwd == STATE or STATE in args
     # the state repo's files are signed byte for byte: a system core.autocrlf=true (Git for
     # Windows) would check out another machine's LF file as CRLF and void its signature
-    eol = ["-c", "core.autocrlf=false"] if state else []
+    eol = ["-c", "core.autocrlf=false", "-c", "core.symlinks=false"] if state else []
+    # and a link someone committed there stays a plain file: never read or written through
     return run(["git", *eol, "-c", "credential.helper=", "-c", f"credential.{GH}.helper={GIT_HELPER}", *args],
                cwd=cwd, capture=capture, check=check, input=input, env=gh_env(state))
 
