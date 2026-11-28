@@ -61,7 +61,7 @@ def init(p: core.Project) -> None:
 
 
 def _yes(question: str) -> bool:
-    if not sys.stdin.isatty():
+    if not core.tty():
         return False
     try:
         sys.stderr.write(f"{question} [y/N] ")   # not stdout, which may be redirected

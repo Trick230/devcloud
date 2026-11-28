@@ -17,7 +17,8 @@ web environment in detail. `dc help` lists every option.
 ### First steps
 
 1. Fork devcloud, clone the fork, `./dc setup` (GitHub sign-in in the browser; creates the
-   private `<you>/devcloud-state`, the age key and the Claude Code hooks).
+   private `<you>/devcloud-state`, the age key and the Claude Code hooks; then it offers a
+   fine-grained token for only the repos you pick, through a pre-filled GitHub page).
 2. In each project: `dc secrets push` (if it has a `.env`), then `dc init`; `dc run -- CMD` works.
 3. Optional: `dc drive login` (Drive), `dc secrets set --global MODAL_TOKEN_ID=.. MODAL_TOKEN_SECRET=..`
    or `KAGGLE_USERNAME=.. KAGGLE_KEY=..` (GPU), `dc web-env` (Claude Code web), `dc team join ORG`.

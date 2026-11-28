@@ -83,6 +83,21 @@ class Fail(Exception):
     pass
 
 
+def tty() -> bool:
+    """Someone at a terminal to answer a prompt. On Windows a stdin of NUL (a hook, a job, a
+    script's < /dev/null) also passes isatty(), and getpass reads the console anyway: the
+    console mode call fails on NUL."""
+    if not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    import ctypes
+    import msvcrt
+    mode = ctypes.c_ulong()
+    handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+    return bool(ctypes.windll.kernel32.GetConsoleMode(ctypes.c_void_p(handle), ctypes.byref(mode)))
+
+
 def say(msg: str) -> None:
     print(f"dc: {msg}", file=sys.stderr, flush=True)
 
@@ -340,8 +355,8 @@ def token_warning(exp: float | None, now: float) -> str | None:
     days = int((exp - now) // 86400)
     when = time.strftime("%Y-%m-%d", time.gmtime(exp))
     state = f"expired on {when}" if days < 0 else f"expires in {days} day(s) ({when})"
-    return (f"GitHub token {state}: regenerate it at github.com/settings/tokens, put it in "
-            ".dc/gh-token and DC_GH_TOKEN of each web environment (dc web-env)")
+    return (f"GitHub token {state}: `dc token` makes a new one (pre-filled page); the web "
+            "environments' ones: `dc token web` and `dc token state`")
 
 
 def gh_env(state: bool = False) -> dict:
@@ -360,23 +375,31 @@ def gh(*args: str, capture: bool = True, check: bool = True, input: bytes | None
     return run([tool("gh"), *args], capture=capture, check=check, input=input, env=gh_env(), cwd=cwd)
 
 
-def login() -> None:
-    """Takes the token of a system gh if there is one, else signs in through the browser."""
+def login() -> bool:
+    """Takes the token of a system gh if there is one, else signs in through the browser
+    (True: that browser token, which reaches every repo of the account)."""
     sys_gh = shutil.which("gh")
     if sys_gh and os.path.abspath(sys_gh) != os.path.abspath(tool("gh")):
         r = run([sys_gh, "auth", "token"], check=False)
         if r.returncode == 0 and out(r):
             write(TOKEN, out(r).encode() + b"\n", private=True)
             say("GitHub token taken from the system gh")
-            return
+            return False
     env = dict(gh_env(), GH_PROMPT_DISABLED="")
     env.pop("GH_TOKEN", None)
     subprocess.run([tool("gh"), "auth", "login", "--hostname", "github.com", "--git-protocol",
                     "https", "--web", "--insecure-storage", "--scopes", "repo,workflow"], env=env, check=True)
     t = out(run([tool("gh"), "auth", "token"], env=env))
     write(TOKEN, t.encode() + b"\n", private=True)
-    say("this token reaches every repo of the account; a narrower one: a fine-grained token "
-        "(github.com/settings/tokens, only the repos dc uses) in .dc/gh-token")
+    return True
+
+
+def logout() -> None:
+    """Drops the browser sign-in's token from dc's own gh config (gh would fall back to it
+    whenever .dc/gh-token is missing)."""
+    env = dict(gh_env())
+    env.pop("GH_TOKEN", None)
+    run([tool("gh"), "auth", "logout", "--hostname", "github.com"], env=env, check=False)
 
 
 GIT_HELPER = '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'

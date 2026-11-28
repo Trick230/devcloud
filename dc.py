@@ -46,6 +46,8 @@
                             Claude Code accounts on this machine: save the signed-in one, switch
                             to another without the browser (settings, memory, sessions shared)
   dc web-env                what to paste into claude.ai for a web environment (per account)
+  dc token [pc|web|state]   a new fine-grained GitHub token through its pre-filled page (this
+                            machine's; web: DC_GH_TOKEN, state: DC_GH_STATE_TOKEN of web sessions)
   dc report push FILE       a web session's boot report into the state repo (dc-hook.sh)
   dc report [show]          the project's last web boot report, read on another machine
   dc session start|claim|beat|end|prompt SID  hooks: web branches into the PC's branch, a warning when another
@@ -120,13 +122,23 @@ def setup(ci: bool, web: bool = False, preps: list[str] | None = None) -> int:
         return 0
     if ci:
         return 0
+    broad = False
     if not core.gh_token():
-        if not sys.stdin.isatty():
+        if not core.tty():
             # the browser sign-in would wait forever in a sandbox setup script or a job
             raise Fail("no GitHub token: set DC_GH_TOKEN (in a web sandbox: the environment's variables)")
-        core.login()
-    core.ensure_state()
+        broad = core.login()
+    core.ensure_state()   # the broad token can still create the state repo
     core.ensure_key()
+    if broad:   # now narrow it: only the repos devcloud uses
+        say("the browser token reaches every repo of your account; a fine-grained one reaches "
+            "only the repos you pick")
+        if run._yes("make the fine-grained one now?") and web.renew("pc"):
+            core.logout()
+            say("the browser token is no longer kept here; revoke it too: "
+                "https://github.com/settings/applications (GitHub CLI)")
+        else:
+            say("later: `dc token`")
     p = core.project()
     if p:
         core.register(p)
@@ -201,6 +213,12 @@ def main(argv: list[str]) -> int:
             from devcloud import hooks
             done = hooks.install()
             say("Claude Code hooks: " + ("; ".join(done) if done else "all in place"))
+            return 0
+        if cmd == "token":
+            kind = rest[0] if rest else "pc"
+            if kind not in ("pc", "web", "state"):
+                raise Fail("dc token [pc|web|state]")
+            web.renew(kind)
             return 0
         if cmd == "web-env":
             sys.stdout.write(web.env_text())

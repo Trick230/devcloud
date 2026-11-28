@@ -11,7 +11,6 @@ import getpass
 import os
 import re
 import shlex
-import sys
 import urllib.error
 import urllib.request
 from urllib.parse import urlencode
@@ -63,13 +62,47 @@ def can_set_secrets(tok: str, repo: str) -> str | None:
     return m.group(0).decode() if m else "gh api failed"
 
 
-def ask_token(path: str, link: str, repos: str, check) -> str | None:
+def specs(o: str) -> dict:
+    """kind: (token file, pre-filled page, repositories to choose, check(tok) -> None or why not)."""
+    st = core.state_repo()
+    return {
+        "pc": (core.TOKEN, token_link("devcloud", o, "devcloud on this machine", contents="write",
+                                      actions="write", secrets="write", workflows="write"),
+               f"{o}/devcloud, {st} and your projects",
+               lambda t: can_push(t, st) or can_set_secrets(t, f"{o}/devcloud")),
+        "web": (core.WEB_TOKEN, token_link("devcloud web", o, "devcloud web sessions: projects and devcloud",
+                                           contents="read", actions="write", secrets="write"),
+                f"{o}/devcloud and your projects", lambda t: can_set_secrets(t, f"{o}/devcloud")),
+        "state": (core.STATE_TOKEN, token_link("devcloud state", o, "devcloud web sessions: the state repo",
+                                               contents="write"),
+                  st, lambda t: can_push(t, st)),
+    }
+
+
+def renew(kind: str) -> bool:
+    """A new token of that kind through its pre-filled page (dc token): True when one was kept."""
+    if not core.tty():
+        raise core.Fail("dc token asks for the token: run it in a terminal")
+    path, link, repos, check = specs(core.owner())[kind]
+    env = [v for v in ("DC_GH_TOKEN", "GH_TOKEN", "GITHUB_TOKEN") if os.environ.get(v)]
+    if kind == "pc" and env:
+        core.say(f"warning: {env[0]} is set and wins over {path}: unset it to use the new token")
+    if not ask_token(path, link, repos, check, new=True):
+        return False
+    core.say(f"kept in {path}" + ("; paste it into DC_GH_TOKEN" if kind == "web" else
+                                   "; paste it into DC_GH_STATE_TOKEN" if kind == "state" else "")
+             + (" of each web environment (dc web-env)" if kind != "pc" else ""))
+    return True
+
+
+def ask_token(path: str, link: str, repos: str, check, new: bool = False) -> str | None:
     """A missing token, pasted in after its pre-filled page (interactive only) and checked
     (check(tok) -> None, or why not) before it is kept in path. The prompt never goes to
     stdout, which may be redirected (dc web-env > file)."""
-    if not sys.stdin.isatty():
+    if not core.tty():
         return None
-    core.say(f"no {os.path.basename(path)} yet. Open {link}\n  choose 'Only select repositories': "
+    head = f"a new {os.path.basename(path)}" if new else f"no {os.path.basename(path)} yet"
+    core.say(f"{head}. Open {link}\n  choose 'Only select repositories': "
              f"{repos}; Generate, then paste it here (hidden; empty: skip)")
     while True:
         try:
@@ -97,16 +130,11 @@ def env_text() -> str:
         except OSError:
             got = ""
         return got or ask_token(path, link, repos, check) or f"({what}; make it at {link})"
+    sp = specs(o)
     tok = token(core.WEB_TOKEN, f"put it in {core.WEB_TOKEN}: fine-grained, the project repos and "
-                "devcloud; Contents read, Actions and Secrets read/write",
-                token_link("devcloud web", o, "devcloud web sessions: projects and devcloud",
-                           contents="read", actions="write", secrets="write"),
-                f"{o}/devcloud and your projects", lambda t: can_set_secrets(t, f"{o}/devcloud"))
+                "devcloud; Contents read, Actions and Secrets read/write", *sp["web"][1:])
     stok = token(core.STATE_TOKEN, f"put it in {core.STATE_TOKEN}: fine-grained, only "
-                 f"{core.state_repo()}; Contents read/write",
-                 token_link("devcloud state", o, "devcloud web sessions: the state repo",
-                            contents="write"),
-                 core.state_repo(), lambda t: can_push(t, core.state_repo()))
+                 f"{core.state_repo()}; Contents read/write", *sp["state"][1:])
     teams, repos = [], []
     for inst in core.joined():   # its key and a token for its state repo only
         try:

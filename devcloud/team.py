@@ -104,10 +104,20 @@ def init(org: str) -> None:
     core.use(inst)
     core.lock_state()
     url = f"{core.GH}/{inst.repo}.git"
-    if core.git("ls-remote", "-q", url, "HEAD", check=False).returncode == 0:
+    head = core.git("ls-remote", "-q", url, "HEAD", check=False)
+    if head.returncode == 0 and core.out(head):
         raise Fail(f"{inst.repo} exists already: `dc team join {org}` with a member's key")
-    say(f"creating the private repo {inst.repo}")
-    core.gh("repo", "create", inst.repo, "--private", "--description", "devcloud team state")
+    if head.returncode == 0:
+        say(f"using the empty {inst.repo}")   # made on GitHub by hand: see below
+    else:
+        say(f"creating the private repo {inst.repo}")
+    r = head if head.returncode == 0 else core.gh(
+        "repo", "create", inst.repo, "--private", "--description", "devcloud team state", check=False)
+    if r.returncode != 0:
+        raise Fail(f"could not create {inst.repo} ({core.out(r) or (r.stderr or b'').decode().strip()[-200:]}): "
+                   "a fine-grained token cannot create repos. Create it on GitHub (private, empty: "
+                   f"https://github.com/new?owner={org}&name={inst.repo.split('/')[1]}&visibility=private) "
+                   f"with a token that can, then `dc team init {org}` again")
     try:
         core.git("clone", "-q", url, inst.state)
         core.run([core.tool("age-keygen"), "-o", inst.key])
@@ -177,7 +187,7 @@ def default_org(joined: bool) -> str:
 
 
 def _ask(prompt: str) -> str | None:
-    if not sys.stdin.isatty():
+    if not core.tty():
         return None
     try:
         return input(prompt).strip() or None
@@ -227,7 +237,7 @@ def join(org: str | None = None, source: str | None = None) -> None:
             if not os.path.isfile(invite):
                 _request(inst, me)
                 _undo(inst)
-                if sys.stdin.isatty():
+                if core.tty():
                     if not _wait_invite(inst, me):
                         say(f"no invite yet: `dc team join {org}` again once a member has added you")
                         return
@@ -327,7 +337,7 @@ def add(org: str | None, login: str | None, code: str | None) -> None:
 
 def store_token(org: str | None) -> None:
     inst = core.Instance(core.check_org(org or default_org(False)))
-    if sys.stdin.isatty():
+    if core.tty():
         import getpass
         t = getpass.getpass(f"GitHub token for {inst.team} (hidden): ")
     else:

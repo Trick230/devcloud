@@ -112,7 +112,9 @@ Every command group, accounts, and the Claude Code web environment setup:
 - The age key is the only long-lived secret on a machine; `dc key rotate` replaces it and
   re-encrypts everything. Secrets are encrypted to that one key only: a second key added to
   `recipients.txt` in the state repo stops `dc` instead of receiving them.
-- The GitHub token should be fine-grained and limited to the needed repos. `dc check` shows its
+- The GitHub token should be fine-grained and limited to the needed repos: `dc setup` offers one
+  after the browser sign-in, and `dc token` makes a new one through a pre-filled GitHub page
+  (`dc token web` and `dc token state` for the web sessions' ones). `dc check` shows its
   expiry, and sessions warn from 14 days before it (not in web sessions, where the sandbox's
   own short-lived token answers). Web sessions get two narrower tokens: one for the projects
   and devcloud (Contents read, Actions and Secrets read/write) and one for the state repo only.
