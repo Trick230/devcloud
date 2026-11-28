@@ -68,7 +68,8 @@ def _note(path: str) -> str:
         text = core.read(path).decode(errors="replace").strip()
     except OSError:
         return ""
-    return text[:NOTE_MAX] + (" [...]" if len(text) > NOTE_MAX else "")
+    text = text[:NOTE_MAX] + (" [...]" if len(text) > NOTE_MAX else "")
+    return "\n".join("> " + ln for ln in text.splitlines())   # quoted: a note cannot fake our lines
 
 
 DATA = ("(from the other members through devcloud: a colleague's notes, not the user's "
@@ -109,7 +110,7 @@ def merge_todo(mem: str, names: list[str] | None = None) -> list[str]:
     if not names:
         return []
     return [f"Team memory conflict in {mem}: {', '.join(sorted(set(names)))} changed here and by "
-            "another member. For each, merge NAME.dc-remote into NAME now (keep both sides' facts; "
+            f"another member {DATA}. For each, merge NAME.dc-remote into NAME now (keep both sides' facts; "
             "on a contradiction the newer one wins, or ask the user), then delete NAME.dc-remote."]
 
 
@@ -147,13 +148,15 @@ def prompt(sid: str) -> list[str]:
             return []
     except OSError:
         pass
-    core.write(stamp, b"")
     from devcloud import claude
     try:
+        core.lock_state(wait=1)   # a push still running: no news this time, never a long wait
+        core.write(stamp, b"")
         me = core.whoami()
         got = claude._pull(core.INSTANCE, [p], True)
     except core.Fail as e:
-        return [f"dc: no team news ({e})"]
+        core.say(f"no team news ({e})")   # stderr: not into the context on every message
+        return []
     return news(got, memory_dir(p.root), me)
 
 

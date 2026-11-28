@@ -40,8 +40,10 @@ installed outside its own folder.
   `--each`); `dc gpu` runs a script on a free cloud GPU (Modal, then Kaggle).
 - **Agent setup that follows you.** Claude Code configuration, memory and hand-offs sync
   between PCs and web sessions, with a warning when two sessions work on the same project.
-- **Teams.** An organisation's members share a project's secrets, Drive files and agent memory
-  through a team state repo with its own key; personal settings and secrets stay personal.
+- **Teams.** An organisation's members share its projects' secrets, Drive files and agent
+  memory through a team state repo with its own key. Each agent knows what the others are
+  working on before every message. Members join by invite, so no key is copied by hand.
+  Personal settings and secrets stay personal.
 - **Clean by default.** Successful jobs leave no Actions history; `dc gc` trims the rest.
 - **Self-contained.** uv, Python, age, gh and rclone are pinned by sha256 into `.dc/`; only
   `git` and `bash` come from the system.
@@ -78,8 +80,8 @@ dc run -- ./lls test all         # one job on GitHub Actions
 dc run --in refs:in --out out:results -- ./lls batch in out   # files in and out via Drive
 dc gpu gpu/separate.json --in src.flac --out stems/           # one job on a cloud GPU
 dc gc --all                      # trim the Actions history of every project
-dc team join ORG KEYFILE         # this machine joins a team's state (key from a member)
-dc team bind ORG                 # the project uses it (writes .devcloud.json: commit it)
+dc team join ORG [TEAMCODE]      # join a team: a request and your code, then the invite
+dc team add ORG LOGIN CODE       # a member answers it, and prints the team's code
 ```
 
 Every command group, accounts, and the Claude Code web environment setup:
@@ -88,10 +90,11 @@ Every command group, accounts, and the Claude Code web environment setup:
 ## How it works
 
 1. **State repo:** a private `<owner>/devcloud-state` holds the encrypted secrets, Drive
-   manifests, agent files and session claims; every machine clones it into `.dc/state`. A
-   team project (`.devcloud.json`) uses its team's `<org>/devcloud-state` instead.
+   manifests, agent files and session claims; every machine clones it into `.dc/state`. An
+   organisation's repos use its team's `<org>/devcloud-state` instead, once the machine joined.
 2. **Hooks:** Claude Code session hooks pull the state at start, push it after every answer,
-   and bring a web session's `claude/*` branch into the PC's branch.
+   and bring a web session's `claude/*` branch into the PC's branch. In a team project they also
+   pull before each message and pass the other members' news to the agent.
 3. **Jobs:** `dc init` adds a workflow that calls devcloud's reusable `run.yml`; `dc run`
    dispatches it on the pushed commit, with the project's secrets in one Actions secret.
 4. **GPU:** a job spec (`JOB.json`) names the script and its inputs; `dc gpu` tries Modal, then
@@ -128,13 +131,18 @@ Every command group, accounts, and the Claude Code web environment setup:
   deleted before outputs upload.
 - Drive access uses the `drive.file` scope: `dc` sees only the files it uploaded itself.
 - A team has its own repo and key; personal secrets, `~/.claude` and settings never go there.
-  A project's `.devcloud.json` takes effect on a machine only after `dc team bind` there (in a
-  web session, only for the organisation's repos and with its key in the environment), so a
-  cloned repo cannot send your memory to someone else's team. Everyone holding the team key reads everything the team
-  stores: when a member leaves, `dc key rotate --team ORG` and remove their repo access.
-- A team's shared memory and agent files reach every member's agent: trust them like a
-  colleague's code, since a member can write instructions there (prompt injection). Files that
-  run code (hooks, scripts, settings) are never shared.
+  Only the organisation's own repos use the team by themselves (in a web session, only with
+  its key in the environment). A `.devcloud.json` in another repo takes effect only after
+  `dc team bind` there, so a cloned repo cannot send your memory to someone else's team.
+- A new member gets the team key in an invite encrypted to their own age key. Two codes (80
+  bits of each public key's hash) pass directly between the newcomer and the member who
+  invites them. Someone who can write the state repo can neither take the key nor swap in a
+  team key of their own. Everyone holding the team key reads everything the team stores:
+  when a member leaves, `dc key rotate --team ORG` and remove their repo access.
+- A team's shared memory, live notes and agent files reach every member's agent: trust them
+  like a colleague's code, since a member can write instructions there (prompt injection). The
+  agent is told they are a colleague's notes, not your instructions. Files that run code
+  (hooks, scripts, settings) are never shared.
 - On Windows, `.dc/` and the projects' `.env` files are readable by your user only (`dc setup`
   fixes older ones). Web boot reports have tokens, keys and `.env` values masked before they
   are stored.
@@ -162,7 +170,7 @@ CI runs the tests on Linux and Windows, x64 and ARM64, on every push.
 - `dc claude` does not propagate deletions; a file changed on two machines leaves the other
   copy as `<name>.dc-remote`: merge it into the file and delete it, and the next push stores
   your version. In a team project, lines that two members only added to a memory file are
-  merged by themselves.
+  merged by themselves; for any other change, the agent is asked to merge the copy.
 - A Claude Code web session reaches only the repos it was started with, and its GitHub proxy
   refuses Actions secret writes: run `dc secrets gh` on a PC.
 

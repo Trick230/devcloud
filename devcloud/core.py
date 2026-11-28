@@ -522,8 +522,11 @@ def instance_for(p: "Project | None") -> Instance:
     web = bool(os.environ.get("CLAUDE_CODE_REMOTE")) and not CI
     if org is None and owner and ORG_RE.fullmatch(owner):
         mine = Instance(owner)
+        if not web and os.path.isfile(os.path.join(mine.dir, "left")):
+            raise Fail(f"{p.name} belongs to {owner}, whose team this machine left: its memory stays "
+                       f"out of the personal state (delete {mine.dir} to make {owner}'s repos personal)")
         if (os.environ.get(mine.key_env, "").strip() if web
-                else os.path.isdir(os.path.join(mine.state, ".git"))):
+                else os.path.isdir(os.path.join(mine.state, ".git")) and os.path.isfile(mine.key)):
             org = owner
     if org is None:
         teams = [i.team for i in joined() if repo and repo in i.bound() and owner != i.team]
@@ -784,7 +787,11 @@ def rotate_key() -> list[str]:
         raise Fail(f"rotate on a lasting machine with the key file (not where {INSTANCE.key_env} sets it)")
     ensure_state()
     ensure_key()
-    rels = [f for f in out(git("ls-files", "*.age", cwd=STATE)).splitlines() if f]
+    rels = [f for f in out(git("ls-files", "*.age", cwd=STATE)).splitlines()
+            if f and not f.startswith(("invites/", "requests/"))]
+    for f in out(git("ls-files", "invites", cwd=STATE)).splitlines():   # they hold the old key
+        if f:
+            os.remove(os.path.join(STATE, f))
     plain = {f: decrypt(read(os.path.join(STATE, f))) for f in rels}
     old_mac = mac_key()
     vouched = [f for f in out(git("ls-files", cwd=STATE)).splitlines() if f and signed(f, old_mac)]
@@ -810,7 +817,8 @@ def rotate_key() -> list[str]:
         os.chmod(KEY, 0o600)
     new_mac = mac_key(KEY)
     sigs = [s for s in (sign(f, new_mac) for f in vouched) if s]
-    commit_state("age key rotated", ["recipients.txt", *rels, *sigs, *revouch(old_mac, new_mac)])
+    inv = ["invites"] if os.path.isdir(os.path.join(STATE, "invites")) else []
+    commit_state("age key rotated", ["recipients.txt", *rels, *sigs, *revouch(old_mac, new_mac), *inv])
     os.remove(old)
     return rels
 

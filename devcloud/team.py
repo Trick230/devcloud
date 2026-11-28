@@ -2,11 +2,11 @@
 .dc/teams/<org>/state) with its own age key, for the projects bound to it.
 
   init ORG      creates the private repo and the team's key (one member, once)
-  join ORG      clones it here and takes the team key from an invite to your own age key; without
-                one, leaves a request (your public key) and prints its code for a member
-  add ORG LOGIN CODE  a member answers a request: CODE (the end of the requester's public key,
-                which they tell you themselves) proves the request is theirs; the team key goes
-                into invites/<login>.age, encrypted to that key alone
+  join ORG      leaves a request (your personal public key) and prints its code
+  add ORG LOGIN CODE  a member answers it: CODE, which the requester tells them themselves, proves
+                the request is theirs; the team key goes into invites/<login>.age, encrypted to
+                that key alone, and add prints the team key's code
+  join ORG TEAMCODE  opens the invite, once TEAMCODE (from the member) proves the team's key
   join ORG KEYFILE|-  or with the key itself (a file, stdin, or DC_TEAM_KEY_<ORG>)
   token ORG     stores a GitHub token for the team's repos (stdin), when the usual one cannot
   bind ORG      ties the current project to the team: writes its .devcloud.json (commit it)
@@ -44,8 +44,22 @@ def remove_tree(path: str) -> None:
         shutil.rmtree(path, onexc=retry) if sys.version_info >= (3, 12) else shutil.rmtree(path, onerror=retry)
 
 
-CODE = 10                                     # characters of a public key read out (~50 bits)
 PUB_RE = re.compile(r"age1[02-9ac-hj-np-z]{58}")   # an age X25519 recipient
+CODE_RE = re.compile(r"[a-z2-7]{4}(-[a-z2-7]{4}){3}")
+
+
+def key_code(pub: str) -> str:
+    """80 bits of the public key's sha256, read out between two people to prove a key is the one
+    meant: a key made to match it would take about 2^80 tries."""
+    import base64
+    import hashlib
+    c = base64.b32encode(hashlib.sha256(pub.strip().encode()).digest()).decode().lower()[:16]
+    return "-".join(c[i:i + 4] for i in range(0, 16, 4))
+
+
+def _norm(code: str) -> str:
+    c = re.sub(r"[\s-]", "", code.lower())
+    return "-".join(c[i:i + 4] for i in range(0, len(c), 4))
 
 
 def _key_text(inst: core.Instance, source: str | None) -> str | None:
@@ -139,6 +153,9 @@ def _clone(inst: core.Instance) -> None:
 
 def join(org: str, source: str | None = None) -> None:
     inst = core.Instance(core.check_org(org))
+    team_code = None
+    if source and source != "-" and not os.path.exists(source) and CODE_RE.fullmatch(_norm(source)):
+        team_code, source = _norm(source), None
     key = _key_text(inst, source)
     _fresh(inst)
     invite = None
@@ -152,6 +169,12 @@ def join(org: str, source: str | None = None) -> None:
                 _request(inst, me)
                 _undo(inst)
                 return
+            if team_code is None:
+                raise Fail(f"an invite is waiting: `dc team join {org} CODE` with the team code the "
+                           "member who added you told you")
+            if key_code(core.only_recipient(core.recipient_keys())) != team_code:
+                raise Fail(f"the team code does not match {inst.repo}'s key: someone else may have "
+                           "changed it. Ask the member who added you to check `dc team add`'s code")
             personal = core.PERSONAL.key
             if not os.path.isfile(personal):
                 raise Fail(f"no personal age key ({personal}) to open the invite: `dc setup` first")
@@ -162,6 +185,8 @@ def join(org: str, source: str | None = None) -> None:
             key = keys[0] + "\n"
         core.write(inst.key, key.encode(), private=True)
         core.ensure_key()       # the key must be the one recipients.txt names
+        if os.path.isfile(os.path.join(inst.dir, "left")):
+            os.remove(os.path.join(inst.dir, "left"))   # a member again
         if invite:
             os.remove(invite)   # opened: it served its purpose
             core.commit_state(f"team join {os.path.basename(invite)[:-4]}", ["invites"])
@@ -170,6 +195,12 @@ def join(org: str, source: str | None = None) -> None:
         raise
     say(f"joined {org} ({inst.state}); its own repos now use the team by themselves. A project "
         f"of the team outside the organisation: `dc team bind {org}` in it")
+    core.use(core.PERSONAL)
+    moved = sorted(r for r in core.registry() if r.partition("/")[0].lower() == org)
+    if moved:
+        say(f"warning: {', '.join(moved)} used your personal state until now. From the next sync "
+            "their Claude memory goes to the team, readable by every member: move private notes "
+            "out of their memory folders first")
 
 
 def _request(inst: core.Instance, me: str) -> None:
@@ -181,8 +212,8 @@ def _request(inst: core.Instance, me: str) -> None:
     core.write(os.path.join(inst.state, "requests", me + ".pub"), pub.encode() + b"\n")
     core.commit_state(f"team request {me}", ["requests"])
     say(f"asked to join {inst.team}. Tell a member yourself (a call or a chat, not through "
-        f"GitHub): `dc team add {inst.team} {me} {pub[-CODE:]}`. Then run `dc team join "
-        f"{inst.team}` again")
+        f"GitHub): `dc team add {inst.team} {me} {key_code(pub)}`. They tell you a code back: "
+        f"then `dc team join {inst.team} THEIRCODE`")
 
 
 def add(org: str, login: str | None, code: str | None) -> None:
@@ -199,14 +230,15 @@ def add(org: str, login: str | None, code: str | None) -> None:
         raise Fail(f"no request from {login}: they run `dc team join {org}` first") from None
     if not PUB_RE.fullmatch(pub):
         raise Fail(f"{req} holds no age public key")
-    if pub[-CODE:] != code.strip().lower():
+    if key_code(pub) != _norm(code):
         raise Fail(f"the code does not match {login}'s request: someone else may have written it. "
                    f"Ask {login} for the code `dc team join {org}` printed, and run join again")
     sealed = core.run([core.tool("age"), "-r", pub], input=core.read(inst.key)).stdout
     core.write(os.path.join(inst.state, "invites", login + ".age"), sealed)
     os.remove(req)
     core.commit_state(f"team add {login}", ["invites", "requests"])
-    say(f"invited {login}: they run `dc team join {org}` again")
+    team_pub = core.only_recipient(core.recipient_keys())
+    say(f"invited {login}. Tell them yourself: `dc team join {org} {key_code(team_pub)}`")
 
 
 def store_token(org: str) -> None:
@@ -290,5 +322,6 @@ def leave(org: str) -> None:
         raise Fail(f"{', '.join(others)} still bound to {inst.team} here: `dc team unbind "
                    f"{inst.team}` in each (and remove its {core.PROJECT_FILE}) first")
     remove_tree(inst.dir)
+    core.write(os.path.join(inst.dir, "left"), b"")
     say(f"left {inst.team} on this machine. You still know its key: ask a member to run "
         f"`dc key rotate --team {inst.team}` and to remove your access to {inst.repo}")

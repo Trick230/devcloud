@@ -690,6 +690,7 @@ class Instances(unittest.TestCase):
 
     def join(self, org):
         os.makedirs(os.path.join(core.TEAMS, org, "state", ".git"))
+        core.write(core.Instance(org).key, b"AGE-SECRET-KEY-1A\n")
         return core.Instance(org)
 
     def test_web(self):
@@ -759,17 +760,28 @@ class Instances(unittest.TestCase):
         ana_dir = os.path.join(self.tmp, "ana", "teams", "foreshock-grid")
         self.assertFalse(os.path.exists(os.path.join(ana_dir, "state")))
         self.assertFalse(os.path.exists(os.path.join(ana_dir, "age-key.txt")))
-        code = roles["ana"][-team.CODE:]
+        code = team.key_code(roles["ana"])
+        self.assertRegex(code, team.CODE_RE)
         with self.assertRaisesRegex(core.Fail, "does not match"):
-            run("me", team.add, "foreshock-grid", "ana", roles["me"][-team.CODE:])
-        run("me", team.add, "foreshock-grid", "ana", code.upper())
+            run("me", team.add, "foreshock-grid", "ana", team.key_code(roles["me"]))
+        run("me", team.add, "foreshock-grid", "ana", code.upper().replace("-", " "))
         self.assertTrue(os.path.isfile(os.path.join(st, "invites", "ana.age")))
         self.assertFalse(os.path.exists(os.path.join(st, "requests", "ana.pub")))
-        run("ana", team.join, "foreshock-grid")    # the invite: joined
+        with self.assertRaisesRegex(core.Fail, "invite is waiting"):   # not without the team's code
+            run("ana", team.join, "foreshock-grid")
+        with self.assertRaisesRegex(core.Fail, "team code does not match"):
+            run("ana", team.join, "foreshock-grid", code)
+        self.assertFalse(os.path.exists(os.path.join(ana_dir, "age-key.txt")))
+        run("ana", team.join, "foreshock-grid", team.key_code(team_pub))    # the invite: joined
         self.assertEqual(core.read(os.path.join(ana_dir, "age-key.txt")), core.read(os.path.join(mine, "age-key.txt")).splitlines()[-1] + b"\n")
         self.assertFalse(os.path.exists(os.path.join(ana_dir, "state", "invites", "ana.age")))
         with self.assertRaisesRegex(core.Fail, "no request"):
             run("me", team.add, "foreshock-grid", "ana", code)
+        core.write(os.path.join(st, "invites", "junk.age"), b"not the team's")   # planted or pending
+        g("add", "invites", cwd=st)
+        g("-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "-m", "junk", cwd=st)
+        run("me", lambda: (core.use(core.Instance("foreshock-grid")), core.rotate_key()))   # not blocked
+        self.assertFalse(os.path.exists(os.path.join(st, "invites", "junk.age")))   # held the old key
         with self.assertRaisesRegex(core.Fail, "not a GitHub token"):
             with unittest.mock.patch.object(sys, "stdin", __import__("io").StringIO("nope")):
                 team.store_token("foreshock-grid")
@@ -789,7 +801,9 @@ class Instances(unittest.TestCase):
             team.leave("foreshock-grid")
         inst.bind("ana/fg", on=False)
         team.leave("foreshock-grid")
-        self.assertFalse(os.path.exists(inst.dir))
+        self.assertFalse(os.path.exists(inst.state))
+        with self.assertRaisesRegex(core.Fail, "left"):   # the org's repos stop, not go personal
+            core.instance_for(self.p)
 
     def test_gc_token(self):
         from devcloud import run

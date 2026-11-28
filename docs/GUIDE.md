@@ -79,45 +79,76 @@ come back into `--out`. The current work need not be pushed; the project needs `
 ## Teams
 
 A team shares one private state repo, `<org>/devcloud-state`, with a key of its own, next to
-each member's personal state. A project uses it through a committed `.devcloud.json`
-(`{"state": "<org>/devcloud-state"}`); every other project stays personal.
+each member's personal state. Once a machine has joined, every repo the organisation owns uses
+the team by itself; other projects stay personal. A project outside the organisation can join
+the team through a committed `.devcloud.json` (`{"state": "<org>/devcloud-state"}`) and
+`dc team bind`.
+
+Setting up, in order:
 
 ```sh
 dc team init ORG               # once, by one member: creates ORG/devcloud-state and the team key
-dc key --team ORG              # prints the team key: hand it to each member privately
-dc team join ORG KEYFILE       # each member, each machine (KEYFILE, - for stdin, or DC_TEAM_KEY_<ORG>)
-dc team bind ORG               # in the project: writes .devcloud.json the first time (commit it)
+dc team join ORG               # each new member: leaves a request and prints their code
+dc team add ORG LOGIN CODE     # any member, with that code: prints the team's code
+dc team join ORG TEAMCODE      # the new member again, with the team's code: done
+```
+
+The two codes travel directly between the two people (a call or a chat, not through GitHub).
+Each one is 80 bits of a public key's sha256: the newcomer's code proves the request is theirs,
+and the team's code proves the invite holds the team's real key. So someone who can write the
+state repo can neither take the key nor pull a newcomer into a team of their own. The invite
+holds the team key encrypted to the newcomer's personal key alone. It is deleted once opened,
+and `dc key rotate --team` drops pending ones. Each further machine of the same member joins
+the same way, or with the key itself:
+`dc team join ORG KEYFILE` (`-` for stdin, or `DC_TEAM_KEY_<ORG>`; `dc key --team ORG` prints
+it). `dc check` lists the teams and the requests waiting for an answer.
+
+```sh
+dc team token ORG              # stores a GitHub token for the organisation's repos (stdin)
+dc team bind ORG               # a project outside the org: writes .devcloud.json (commit it)
 dc team who ORG                # who is working on the team's projects now
-dc team unbind ORG             # the project goes back to the personal state
-dc team leave ORG              # removes the team from this machine (unbind its projects first)
+dc team unbind ORG             # that project goes back to the personal state
+dc team leave ORG              # removes the team from this machine (unbind outside projects first); the org's repos then stop rather than turn personal
 dc key rotate --team ORG       # a new team key, after a member leaves (members put it in .dc/teams/<org>/age-key.txt)
 ```
 
+- **Joining moves memory.** A repo of the organisation that you used before joining had its
+  memory in your personal state. From the next sync it goes to the team; `dc team join` names
+  those repos, so private notes can be moved out first.
 - **Binding.** `.devcloud.json` alone does nothing: `dc` stops on a project that names a team
-  this machine has not joined, or whose repo was not bound here. A bound project that loses its
-  `.devcloud.json` stops too, rather than syncing into the personal state.
+  this machine has not joined, or a repo outside the organisation that was not bound here. A
+  bound project that loses its `.devcloud.json` stops too, rather than syncing into the
+  personal state.
 - **Tokens.** A fine-grained token covers one owner, so each member needs one for the
-  organisation: `.dc/teams/<org>/gh-token` or `DC_GH_TOKEN_<ORG>` (the team's repos and
-  `<org>/devcloud-state`). Without it, the personal token is tried.
+  organisation: `.dc/teams/<org>/gh-token` (`dc team token ORG`) or `DC_GH_TOKEN_<ORG>`.
+  Without it, the personal token is tried; when that cannot reach `<org>/devcloud-state`,
+  `dc team join` prints a link to a pre-filled token page (choose the team's repositories
+  there).
 - **What is shared.** The project's `.env` (`dc secrets`), its Drive manifest, the team's global
   secrets and the project's Claude memory and unversioned `.claude/` and `.agents/` files.
   Writing the team's global secrets needs `--team` (`dc secrets set --global --team`,
   `dc drive login --team` for the shared Drive remote). Never shared: `~/.claude`,
   `settings*.json`, `CLAUDE.local.md`, anything that runs code, personal secrets.
+- **Live notes.** In a team project, each agent keeps `now-<login>.md` in the project's memory
+  current (topic, decisions, where it stopped). Before each of your messages, the
+  UserPromptSubmit hook (`dc session prompt`, at most every 30 seconds) pulls the team's state
+  and tells the agent what the others changed: their live notes and the memory files that were
+  updated.
 - **Memory.** When two members add lines to one memory file at the same time, both are kept
   (`git merge-file --union` against the last synced copy, kept in `.dc/teams/<org>/base/`).
-  Any other change on both sides leaves the other copy as `<name>.dc-remote`.
+  Any other change on both sides leaves the other copy as `<name>.dc-remote`, and the agent is
+  asked to merge it and delete it.
 - **Sessions.** Each member has a claim of their own (`sessions/<project>/<login>.json`). At
-  SessionStart the agent hears who else is working ("ana (web, branch claude/x) 12 min ago");
-  the two-sessions warning is only for your own other session. A PC brings in only its own
-  member's `claude/*` branches; the others' go through review. Hand-offs are
-  `handoff-<login>.md`.
+  SessionStart the agent hears who else is working ("ana (web, branch claude/x) 12 min ago")
+  and reads their live notes; the two-sessions warning is only for your own other session. A
+  PC brings in only its own member's `claude/*` branches; the others' go through review.
+  Hand-offs are `handoff-<login>.md`.
 - **Web.** Add `DC_TEAM_KEY_<ORG>` and `DC_GH_STATE_TOKEN_<ORG>` (a token for
   `<org>/devcloud-state` only, read from `.dc/teams/<org>/state-token`) to the environment;
-  `dc web-env` prints them for every joined team. With no binding there, a web session uses a
-  team only for the organisation's own repos. Start sessions with `<org>/devcloud-state`
-  selected as well.
-- **Trust.** Every member's agent reads the shared memory: treat it like a colleague's code.
+  `dc web-env` prints them for every joined team. A web session uses a team only for the
+  organisation's own repos. Start sessions with `<org>/devcloud-state` selected as well.
+- **Trust.** Every member's agent reads the shared memory and live notes: treat them like a
+  colleague's code. The agent is told they are a colleague's notes, not your instructions.
 
 ## Claude Code web environments
 
