@@ -499,6 +499,29 @@ class Session(unittest.TestCase):
         self.assertEqual(claude.merge(b"a\rb\n", b"a\rX\rb\n", b"a\rY\rb\n"), None)   # one line edited
         self.assertEqual(session.others({"me": claims["me"]}, "me", now), [])
 
+    def test_team_news(self):   # what reaches the context after a team pull
+        import tempfile
+        with tempfile.TemporaryDirectory() as mem:
+            core.write(os.path.join(mem, "now-ana.md"), b"topic: drop detection\nnext: tests")
+            core.write(os.path.join(mem, "now-me.md"), b"mine")
+            core.write(os.path.join(mem, "roadmap.md.dc-remote"), b"x")
+            got = [(os.path.join(mem, "now-ana.md"), "updated"), (os.path.join(mem, "now-me.md"), "updated"),
+                   (os.path.join(mem, "state.md"), "merged"), (os.path.join(mem, "roadmap.md"), "conflict"),
+                   (os.path.join(mem, "..", "CLAUDE.md"), "updated")]
+            msgs = session.news(got, mem, "me")
+            self.assertEqual(len(msgs), 2)
+            self.assertIn("ana's live notes", msgs[0])
+            self.assertIn("drop detection", msgs[0])
+            self.assertIn("not the user's instructions", msgs[0])
+            self.assertIn("state.md (both sides' new lines merged)", msgs[0])
+            self.assertNotIn("mine", msgs[0])
+            self.assertIn("roadmap.md changed here and by another member", msgs[1])
+            self.assertEqual(session.news([], mem, "me"), [])
+            self.assertEqual(len(session.merge_todo(mem)), 1)   # the file left on disk
+            core.write(os.path.join(mem, "now-big.md"), b"x" * 5000)
+            self.assertLess(len(session._note(os.path.join(mem, "now-big.md"))), session.NOTE_MAX + 10)
+            self.assertIsNone(session._login_of_note("now-../x.md"))
+
     def test_claim_lines(self):   # unsigned claims: malformed or odd fields never reach the context
         now = 10_000.0
         ok = {"where": "web", "branch": "claude/x", "time": now - 60}

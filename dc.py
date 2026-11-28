@@ -44,7 +44,7 @@
   dc web-env                what to paste into claude.ai for a web environment (per account)
   dc report push FILE       a web session's boot report into the state repo (dc-hook.sh)
   dc report [show]          the project's last web boot report, read on another machine
-  dc session start|claim|beat|end SID   hooks: web branches into the PC's branch, a warning when another
+  dc session start|claim|beat|end|prompt SID  hooks: web branches into the PC's branch, a warning when another
                             session is active on the project (dc-hook.sh)
 
   dc init                   writes the project's .github/workflows/dc.yml
@@ -325,12 +325,12 @@ def main(argv: list[str]) -> int:
             (claude.pull if a.action == "pull" else claude.push)(a.quiet)
             return 0
         if cmd == "session":
-            ap.add_argument("action", choices=["start", "claim", "beat", "end"])
+            ap.add_argument("action", choices=["start", "claim", "beat", "end", "prompt"])
             ap.add_argument("sid")
             ap.add_argument("--source", default="startup")
             a = ap.parse_args(rest)
-            if a.action == "start":
-                for m in session.start(a.sid, a.source):
+            if a.action in ("start", "prompt"):
+                for m in (session.start(a.sid, a.source) if a.action == "start" else session.prompt(a.sid)):
                     print(m)
             else:
                 {"claim": session.claim, "beat": session.beat, "end": session.end}[a.action](a.sid)

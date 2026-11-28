@@ -310,7 +310,8 @@ def _push(inst: core.Instance, projects: list[core.Project], quiet: bool) -> Non
             f"{len(conflicts)} conflict(s)")
 
 
-def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) -> None:
+def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) -> list[tuple[str, str]]:
+    """Returns (local path, "updated" | "merged" | "conflict") of what came from elsewhere."""
     team = bool(inst.team)
     if team:   # groups() pulled the personal state already
         core.ensure_state()
@@ -319,6 +320,7 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
     key = _key()
     base = os.path.join(core.STATE, "claude")
     written, conflicts, code, unsigned = 0, 0, [], []
+    got: list[tuple[str, str]] = []
     for rel in sorted("claude/" + r for r in _walk(base, ".") if not SKIP.search(r)):
         rel = rel.replace("claude/./", "claude/")
         local = _from_state(rel, projects, team)
@@ -341,6 +343,7 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
                 sync[rel] = sh
                 _synced(team, rel, core.read(stored))
                 written += 1
+                got.append((local, "merged"))
                 continue
         if what == "take_state":
             core.write(local, core.read(stored))
@@ -350,6 +353,7 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
                 _exclude(projects[parts[2]].root, "/".join(parts[3:]))
             sync[rel] = sh
             written += 1
+            got.append((local, "updated"))
             if runs_code(rel):
                 code.append(rel.removeprefix("claude/"))
         elif what == "same":
@@ -360,6 +364,7 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
             sync[rel + "#conflict"] = sh
             say(f"conflict: kept {local}, the stored copy is in {local}.dc-remote")
             conflicts += 1
+            got.append((local, "conflict"))
     core.save_sync(sync)
     if not quiet or written or conflicts:
         say(f"claude pull{f' ({inst.team})' if team else ''}: {written} file(s) updated, "
@@ -369,6 +374,7 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
     if unsigned:   # stored by something without the age key: never applied
         say(f"claude pull: NOT applied, stored without the age key (read the state repo's history; "
             f"`dc trust` if it was you): {', '.join(unsigned)}")
+    return got
 
 
 def runs_code(rel: str) -> bool:
