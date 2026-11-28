@@ -327,7 +327,10 @@ def whoami() -> str:
     name = out(r).lower() if r.returncode == 0 else ""
     if not ORG_RE.fullmatch(name):
         raise Fail("could not tell this machine's GitHub login (dc login)")
-    write(cache, f"{key} {name}\n".encode())
+    try:
+        write(cache, f"{key} {name}\n".encode())
+    except OSError:   # another hook writing it at the same moment
+        pass
     return name
 
 
@@ -524,6 +527,9 @@ def instance_for(p: "Project | None") -> Instance:
         if not os.environ.get(inst.key_env, "").strip():
             raise Fail(f"{p.name}'s {PROJECT_FILE} names the team {org}: set {inst.key_env} (and "
                        f"{inst.token_env}) in this web environment (`dc web-env` on a member's PC)")
+        if repo.partition("/")[0] != org:   # nothing here to bind: only the org's own repos
+            raise Fail(f"{p.name}'s {PROJECT_FILE} names the team {org}, but {repo or 'its repo'} "
+                       f"is not {org}'s: a web session uses a team only for the team's repos")
         return inst
     if not os.path.isdir(os.path.join(inst.state, ".git")):
         raise Fail(f"{p.name}'s {PROJECT_FILE} names the team {org}, which this machine has not "

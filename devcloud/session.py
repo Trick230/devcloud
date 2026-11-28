@@ -55,20 +55,43 @@ def mine(root: str, branch: str) -> bool:
         return True
     email = core.out(core.git("log", "-1", "--format=%ae", branch, cwd=root, check=False)).lower()
     own = core.out(core.git("config", "user.email", cwd=root, check=False)).lower()
-    me = core.whoami()
+    try:
+        me = core.whoami()
+    except core.Fail:
+        return False
     return email.endswith(f"+{me}@users.noreply.github.com") or email == f"{me}@users.noreply.github.com" \
         or bool(own and email == own)
+
+
+_FIELD = re.compile(r"[\w./-]{1,80}")
+
+
+def claim_line(login: str, c: object, now: float) -> str | None:
+    """"ana (web, branch claude/x) 12 min ago" for a live claim, None for a stale or malformed
+    one. Claims are not signed (the GitHub token alone can write them) and go into every
+    member's context: only a login-shaped name and short plain fields get through."""
+    if not core.ORG_RE.fullmatch(login) or not isinstance(c, dict):
+        return None
+    try:
+        age = now - float(c.get("time", 0))
+    except (TypeError, ValueError):
+        return None
+    if not 0 <= age < ACTIVE:
+        return None
+    where_ = str(c.get("where", ""))
+    branch = str(c.get("branch") or "")
+    if not _FIELD.fullmatch(where_) or (branch and not _FIELD.fullmatch(branch)):
+        return None
+    return f"{login} ({where_}{', branch ' + branch if branch else ''}) {int(age // 60)} min ago"
 
 
 def others(claims: dict[str, dict], me: str, now: float) -> list[str]:
     """The team's other members active on the project: one line, for the agent to mention."""
     lines = []
     for login, c in sorted(claims.items()):
-        age = now - float((c or {}).get("time", 0))
-        if login == me or age >= ACTIVE:
-            continue
-        branch = f", branch {c['branch']}" if c.get("branch") else ""
-        lines.append(f"{login} ({c.get('where')}{branch}) {int(age // 60)} min ago")
+        line = None if login == me else claim_line(login, c, now)
+        if line:
+            lines.append(line)
     if not lines:
         return []
     return ["Also working on this project (team): " + "; ".join(lines) + ". Mention it to the user in one line."]
@@ -168,11 +191,17 @@ def web_commits(root: str) -> list[str]:
 
 
 def vouch_web(p: core.Project) -> None:
+    """With the member's personal key, in the personal state, for team projects too: every
+    member holds the team key, so a vouch made with it would not say whose session it was."""
     if os.environ.get("CLAUDE_CODE_REMOTE"):
+        saved = core.INSTANCE
         try:
+            core.use(core.PERSONAL)
             core.vouch(p.name, web_commits(p.root), kind="web")
         except Exception:   # a hook: no key, state or network just means the PC asks first
             pass
+        finally:
+            core.use(saved)
 
 
 def branches(root: str, trusted=lambda sha: True, own=lambda b: True) -> list[str]:
@@ -220,9 +249,9 @@ def branches(root: str, trusted=lambda sha: True, own=lambda b: True) -> list[st
             msgs.append(f"{b} has {n} commit(s) from a web session; the fast-forward of {head} failed "
                         f"(local changes in the way?): {(r.stderr or b'').decode(errors='replace').strip()[-200:]}")
         else:
-            own = core.out(g("log", "--format=%h %s", "--right-only", "--cherry-pick", "-n", "6",
-                             f"HEAD...{b}")).splitlines()
-            lost = "; ".join(own[:5]) + (" ..." if len(own) > 5 else "")
+            picks = core.out(g("log", "--format=%h %s", "--right-only", "--cherry-pick", "-n", "6",
+                               f"HEAD...{b}")).splitlines()
+            lost = "; ".join(picks[:5]) + (" ..." if len(picks) > 5 else "")
             msgs.append(f"{b} has {n} commit(s) from a web session not in {head}, and the two diverged. "
                         f"Its own commits: {lost}. Ask the user: merge or rebase it into {head}, or delete "
                         f"the branch (those commits are lost): git push origin --delete {b.removeprefix('origin/')}")
@@ -288,15 +317,19 @@ def start(sid: str, source: str = "startup") -> list[str]:
                 state.append(e)
         return state[0]
 
-    def trusted(sha: str) -> bool:
+    def trusted(sha: str) -> bool:   # the personal key's vouches (vouch_web), team project or not
+        saved = core.INSTANCE
         try:
-            if fresh() is not None:
-                return False
+            core.use(core.PERSONAL)
             if not keys:
+                if not (pulled and os.path.isdir(os.path.join(core.STATE, ".git"))):
+                    core.ensure_state()
                 keys.append(core.mac_key())
             return core.vouched(p.name, sha, keys[0], kind="web")
         except core.Fail:
             return False
+        finally:
+            core.use(saved)
 
     msgs = [] if os.environ.get("CLAUDE_CODE_REMOTE") or source != "startup" else \
         branches(p.root, trusted, lambda b: mine(p.root, b))
@@ -309,8 +342,12 @@ def start(sid: str, source: str = "startup") -> list[str]:
     if core.INSTANCE.team:
         folder = os.path.join(core.STATE, "sessions", p.name)
         names = os.listdir(folder) if os.path.isdir(folder) else []
+        try:
+            me = core.whoami()
+        except core.Fail:
+            me = ""
         msgs += others({n[:-5]: _load(os.path.join(folder, n)) or {} for n in names if n.endswith(".json")},
-                       core.whoami(), time.time())
+                       me, time.time())
     w = core.token_warning(core.token_expiry(), time.time())   # cached: claim refreshes it
     if w:
         msgs.append(w)

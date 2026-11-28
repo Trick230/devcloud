@@ -161,10 +161,9 @@ def active(state: str, now: float) -> list[str]:
         folder = os.path.join(root, proj)
         for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
             c = session._load(os.path.join(folder, name)) if name.endswith(".json") else None
-            age = now - float((c or {}).get("time", 0))
-            if c and age < session.ACTIVE:
-                branch = f", branch {c['branch']}" if c.get("branch") else ""
-                lines.append(f"{proj}: {name[:-5]} ({c.get('where')}{branch}) {int(age // 60)} min ago")
+            line = session.claim_line(name[:-5], c, now)
+            if line and session._FIELD.fullmatch(proj):
+                lines.append(f"{proj}: {line}")
     return lines
 
 

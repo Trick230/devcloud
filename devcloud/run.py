@@ -155,7 +155,6 @@ def gc_repos(every: bool) -> list[str]:
     if every:
         repos.append(f"{core.owner()}/devcloud")
         repos += [e["repo"] for e in core.registry().values() if e.get("repo")]
-        repos += [r for inst in core.joined() for r in inst.bound()]
     return list(dict.fromkeys(repos))
 
 

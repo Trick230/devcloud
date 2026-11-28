@@ -167,12 +167,15 @@ def _key() -> bytes | None:
 
 
 def _lines(data: bytes | None) -> list[str] | None:
+    """Lines as git merge-file sees them: split on \\n only (str.splitlines also breaks on \\r)."""
     if data is None or b"\0" in data:
         return None
     try:
-        return data.decode().splitlines(keepends=True)
+        text = data.decode()
     except UnicodeDecodeError:
         return None
+    parts = text.split("\n")
+    return [s + "\n" for s in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
 
 
 def _only_adds(base: list[str], new: list[str]) -> bool:
