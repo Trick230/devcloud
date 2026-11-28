@@ -1,5 +1,6 @@
 """The pure parts: three-way merge, .env split and parse, Drive paths, Claude slugs."""
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -485,6 +486,37 @@ class Token(unittest.TestCase):
 
 
 class Session(unittest.TestCase):
+    def test_team_others(self):   # test 7: another member is a line, not the warning
+        now = 10_000.0
+        claims = {"ana": {"where": "web", "branch": "claude/x", "time": now - 720},
+                  "me": {"where": "windows", "time": now - 60},
+                  "old": {"where": "linux", "time": now - session.ACTIVE - 1}}
+        got = session.others(claims, "me", now)
+        self.assertEqual(len(got), 1)
+        self.assertIn("ana (web, branch claude/x) 12 min ago", got[0])
+        self.assertNotIn("old", got[0])
+        self.assertEqual(session.others({"me": claims["me"]}, "me", now), [])
+
+    def test_team_paths(self):   # test 8: per-login claim and hand-off, only own branches
+        p = core.Project("/x", "P", "o/p")
+        saved = core.INSTANCE
+        try:
+            core.use(core.Instance("org"))
+            with unittest.mock.patch.object(core, "whoami", return_value="me"):
+                self.assertEqual(session._rel(p), "sessions/P/me.json")
+                self.assertEqual(session.handoff_name(), "handoff-me.md")
+                for email, ok in (("1+me@users.noreply.github.com", True),
+                                  ("2+ana@users.noreply.github.com", False)):
+                    with unittest.mock.patch.object(core, "git", side_effect=[
+                            subprocess.CompletedProcess([], 0, email.encode(), b""),
+                            subprocess.CompletedProcess([], 0, b"", b"")]):
+                        self.assertEqual(session.mine("/x", "origin/claude/a"), ok)
+        finally:
+            core.use(saved)
+        self.assertEqual(session._rel(p), "sessions/P.json")
+        self.assertEqual(session.handoff_name(), "handoff.md")
+        self.assertTrue(session.mine("/x", "origin/claude/a"))
+
     def test_other_active(self):
         c = {"session": "a", "where": "web", "host": "h", "time": 1000}
         self.assertIsNone(session.other_active(None, "b", 1000))

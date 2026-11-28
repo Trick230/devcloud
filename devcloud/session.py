@@ -4,7 +4,10 @@ start  (SessionStart) on a PC: fast-forwards the checked-out branch to the web s
        claude/* branches (a web session can only push those). Everywhere: warns when another
        session on the project was active in the last ACTIVE seconds.
 claim  (SessionStart, in the background) claims the project in the state repo
-       (sessions/<project>.json).
+       (sessions/<project>.json; a team project: sessions/<project>/<login>.json in the team's
+       state, one claim per member: the warning is for this member's own other session, the
+       others' only a line of who else is working, and only this member's claude/* branches
+       fast-forward the PC's branch).
 beat   (Stop) refreshes this session's claim, at most every BEAT seconds.
 end    (SessionEnd) drops this session's claim.
 Each prints only what the agent must know (nothing when all is well): the hook puts it into
@@ -27,7 +30,48 @@ def where() -> str:
 
 
 def _rel(p: core.Project) -> str:
+    if core.INSTANCE.team:
+        return f"sessions/{p.name}/{core.whoami()}.json"
     return f"sessions/{p.name}.json"
+
+
+def _project() -> core.Project | None:
+    """The project, with its instance (the team's state for a team project) in use."""
+    p = core.project()
+    if p:
+        core.use(core.instance_for(p))
+    return p
+
+
+def handoff_name() -> str:
+    """The project's hand-off in its memory (handoff.py): one per member in a team project."""
+    return f"handoff-{core.whoami()}.md" if core.INSTANCE.team else "handoff.md"
+
+
+def mine(root: str, branch: str) -> bool:
+    """A team project: whether this member's web session pushed branch (the tip's author is
+    the account's noreply address, git_identity, or this checkout's user.email)."""
+    if not core.INSTANCE.team:
+        return True
+    email = core.out(core.git("log", "-1", "--format=%ae", branch, cwd=root, check=False)).lower()
+    own = core.out(core.git("config", "user.email", cwd=root, check=False)).lower()
+    me = core.whoami()
+    return email.endswith(f"+{me}@users.noreply.github.com") or email == f"{me}@users.noreply.github.com" \
+        or bool(own and email == own)
+
+
+def others(claims: dict[str, dict], me: str, now: float) -> list[str]:
+    """The team's other members active on the project: one line, for the agent to mention."""
+    lines = []
+    for login, c in sorted(claims.items()):
+        age = now - float((c or {}).get("time", 0))
+        if login == me or age >= ACTIVE:
+            continue
+        branch = f", branch {c['branch']}" if c.get("branch") else ""
+        lines.append(f"{login} ({c.get('where')}{branch}) {int(age // 60)} min ago")
+    if not lines:
+        return []
+    return ["Also working on this project (team): " + "; ".join(lines) + ". Mention it to the user in one line."]
 
 
 def _load(path: str) -> dict | None:
@@ -41,7 +85,7 @@ def handed_off(root: str) -> str | None:
     """The session that handed off to the next one (handoff.py: "status: pending <sid> ..." in the
     project's memory): its claim is the session this one replaces, not another one."""
     from devcloud import claude
-    path = os.path.join(core.home(), ".claude", "projects", claude.slug(root), "memory", "handoff.md")
+    path = os.path.join(core.home(), ".claude", "projects", claude.slug(root), "memory", handoff_name())
     try:
         with open(path, encoding="utf-8") as f:
             first = f.readline().split()
@@ -65,6 +109,8 @@ def other_active(claim: dict | None, sid: str, now: float, previous: str | None 
 def _claim(p: core.Project, sid: str) -> None:
     rel = _rel(p)
     data = {"session": sid, "where": where(), "host": socket.gethostname(), "time": int(time.time())}
+    if core.INSTANCE.team:   # the others see it in their one line
+        data["branch"] = core.out(core.git("rev-parse", "--abbrev-ref", "HEAD", cwd=p.root, check=False))
     core.write(os.path.join(core.STATE, rel), (json.dumps(data) + "\n").encode())
     core.commit_state(f"session: {p.name} {where()}", [rel])
 
@@ -129,12 +175,13 @@ def vouch_web(p: core.Project) -> None:
             pass
 
 
-def branches(root: str, trusted=lambda sha: True) -> list[str]:
+def branches(root: str, trusted=lambda sha: True, own=lambda b: True) -> list[str]:
     """A PC's checked-out branch fast-forwarded to origin/claude/* (web work); diverged ones reported;
     the ones whose work is already in the pushed branch deleted from origin (the PC can, the web can't).
     trusted(sha): a web session holding the age key vouched for that commit (see vouch_web); anyone
     with the GitHub token alone can push a claude/* branch, so one bringing in any other commit is
-    only reported."""
+    only reported. own(b): a team project's branch of this member (another member's work goes
+    through review, never into this PC's branch by itself)."""
     g = lambda *a: core.git(*a, cwd=root, check=False)
     head = core.out(g("rev-parse", "--abbrev-ref", "HEAD"))
     if not head or head == "HEAD" or head.startswith("claude/"):
@@ -146,6 +193,8 @@ def branches(root: str, trusted=lambda sha: True) -> list[str]:
     up = f"origin/{head}"
     has_up = g("rev-parse", "-q", "--verify", up).returncode == 0
     for b in refs:
+        if not own(b):
+            continue
         if has_up and merged(g, b, up):
             name = b.removeprefix("origin/")
             if g("push", "-q", "origin", "--delete", name).returncode == 0:
@@ -218,7 +267,10 @@ def start(sid: str, source: str = "startup") -> list[str]:
     pulled = os.environ.get("DC_STATE_PULLED") == "1"
     if os.environ.get("CLAUDE_CODE_REMOTE") and source == "startup":
         git_identity()
-    p = core.project()
+    try:
+        p = _project()
+    except core.Fail as e:
+        return [f"dc session: no session check ({e})"]
     if not p:
         return []
     if os.environ.get("CLAUDE_CODE_REMOTE") and source == "startup" and not os.path.exists(_start_file(p.root)):
@@ -246,13 +298,19 @@ def start(sid: str, source: str = "startup") -> list[str]:
         except core.Fail:
             return False
 
-    msgs = [] if os.environ.get("CLAUDE_CODE_REMOTE") or source != "startup" else branches(p.root, trusted)
+    msgs = [] if os.environ.get("CLAUDE_CODE_REMOTE") or source != "startup" else \
+        branches(p.root, trusted, lambda b: mine(p.root, b))
     e = fresh()
     if e:   # the branch news above must still reach the agent
         return msgs + [f"dc session: no session check ({e})"]
     w = other_active(_load(os.path.join(core.STATE, _rel(p))), sid, time.time(), handed_off(p.root))
     if w:
         msgs.append(w)
+    if core.INSTANCE.team:
+        folder = os.path.join(core.STATE, "sessions", p.name)
+        names = os.listdir(folder) if os.path.isdir(folder) else []
+        msgs += others({n[:-5]: _load(os.path.join(folder, n)) or {} for n in names if n.endswith(".json")},
+                       core.whoami(), time.time())
     w = core.token_warning(core.token_expiry(), time.time())   # cached: claim refreshes it
     if w:
         msgs.append(w)
@@ -261,7 +319,7 @@ def start(sid: str, source: str = "startup") -> list[str]:
 
 def claim(sid: str) -> None:
     """start's claim, apart: the hook runs it in the background (a state commit and push)."""
-    p = core.project()
+    p = _project()
     if p:
         core.ensure_state()
         _claim(p, sid)
@@ -269,7 +327,7 @@ def claim(sid: str) -> None:
 
 
 def beat(sid: str) -> None:
-    p = core.project()
+    p = _project()
     if not p:
         return
     vouch_web(p)
@@ -284,7 +342,7 @@ def beat(sid: str) -> None:
 
 
 def end(sid: str) -> None:
-    p = core.project()
+    p = _project()
     if not p:
         return
     vouch_web(p)

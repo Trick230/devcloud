@@ -311,6 +311,26 @@ def token_expiry(refresh: bool = False) -> float | None:
     return exp or None
 
 
+def whoami() -> str:
+    """This machine's GitHub login (lower case): a team's sessions and hand-offs are per member.
+    Cached in .dc/gh-login (keyed by the token's hash; handoff.py reads it too)."""
+    t = gh_token() or os.environ.get("GH_TOKEN", "")
+    key = sha(t.encode())[:16] if t else "-"
+    cache = os.path.join(DC, "gh-login")
+    try:
+        k, name = read(cache).decode().split()
+        if k == key:
+            return name
+    except (OSError, ValueError):
+        pass
+    r = gh("api", "user", "-q", ".login", check=False)
+    name = out(r).lower() if r.returncode == 0 else ""
+    if not ORG_RE.fullmatch(name):
+        raise Fail("could not tell this machine's GitHub login (dc login)")
+    write(cache, f"{key} {name}\n".encode())
+    return name
+
+
 def token_warning(exp: float | None, now: float) -> str | None:
     if exp is None or exp - now > TOKEN_WARN:
         return None
