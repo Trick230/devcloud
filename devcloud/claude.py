@@ -16,6 +16,11 @@ takes the stored copy). Merge what you need from the .dc-remote copy into the fi
 .dc-remote copy, and the next push stores your version. Deleted files are not propagated.
 Files that run code (settings.json, tools, hooks) are applied only when a machine holding the
 age key stored them (state signed.json): a GitHub token alone cannot plant a hook.
+
+A project bound to a team (core.instance_for) syncs into the team's state instead, and only its
+memory and the unversioned .claude/ and .agents/ files: never ~/.claude, settings*.json,
+CLAUDE.local.md or anything that runs code (a teammate could otherwise plant a hook), in
+either direction.
 """
 from __future__ import annotations
 
@@ -59,15 +64,29 @@ def _tracked(root: str) -> frozenset[str]:
     return frozenset(r.stdout.decode(errors="replace").split("\0")) if r.returncode == 0 else frozenset()
 
 
-def pairs(projects: list[core.Project]) -> dict[str, str]:
-    """{state path: local path} of everything synced from this machine."""
+TEAM_SKIP = re.compile(r"(^|/)settings[^/]*\.json$|(^|/)CLAUDE\.local\.md$")
+
+
+def team_ok(rel: str) -> bool:
+    """A file a team instance may hold: a project's memory, or its unversioned .claude/ and
+    .agents/ files that neither hold settings nor run code."""
+    parts = rel.split("/")
+    if parts[:2] == ["claude", "memory"] and len(parts) > 3:
+        return not runs_code(rel)
+    return (parts[:2] == ["claude", "projects"] and len(parts) > 4 and parts[3] in PROJECT_DIRS
+            and not TEAM_SKIP.search(rel) and not runs_code(rel))
+
+
+def pairs(projects: list[core.Project], team: bool = False) -> dict[str, str]:
+    """{state path: local path} of everything synced from this machine (team: into a team
+    instance, only what team_ok lets through)."""
     h, m = core.home(), {}
-    for prefix, (sub, files, dirs) in GLOBAL.items():
+    for prefix, (sub, files, dirs) in ({} if team else GLOBAL).items():
         base = os.path.join(h, sub)
         rels = [f for f in files] + [r for d in dirs for r in _walk(base, d)]
         for r in rels:
             m[f"claude/{prefix}/{r}"] = os.path.join(base, *r.split("/"))
-    for name, (sub, files) in PER_OS.items():
+    for name, (sub, files) in ({} if team else PER_OS).items():
         for f in files:
             m[f"claude/os/{core.OS}/{name}/{f}"] = os.path.join(h, sub, f)
     for p in projects:
@@ -75,11 +94,11 @@ def pairs(projects: list[core.Project]) -> dict[str, str]:
         for r in _walk(mem, "."):
             m[f"claude/memory/{p.name}/{r.removeprefix('./')}"] = os.path.join(mem, *r.split("/"))
         tracked = _tracked(p.root)
-        rels = PROJECT_FILES + [r for d in PROJECT_DIRS for r in _walk(p.root, d)]
+        rels = ([] if team else PROJECT_FILES) + [r for d in PROJECT_DIRS for r in _walk(p.root, d)]
         for r in rels:
             if r not in tracked:
                 m[f"claude/projects/{p.name}/{r}"] = os.path.join(p.root, *r.split("/"))
-    return {k: v for k, v in m.items() if not SKIP.search(k)}
+    return {k: v for k, v in m.items() if not SKIP.search(k) and (not team or team_ok(k))}
 
 
 def _exclude(root: str, rel: str) -> None:
@@ -97,10 +116,12 @@ def _exclude(root: str, rel: str) -> None:
             f.write(("\n" if text and not text.endswith("\n") else "") + top + "\n")
 
 
-def allowed(parts: list[str]) -> bool:
+def allowed(parts: list[str], team: bool = False) -> bool:
     """A state path claude push could have produced: anything else in the state repo (written
     by someone else) never becomes a file here (~/.ssh, a project's .git/hooks, ...)."""
     if any(x in ("", ".", "..") or "\\" in x or ":" in x for x in parts) or SKIP.search("/".join(parts)):
+        return False
+    if team and not team_ok("/".join(parts)):
         return False
     if parts[:3] == ["claude", "global", "claude"] and len(parts) > 3:
         files, dirs = GLOBAL["global/claude"][1:]
@@ -114,11 +135,11 @@ def allowed(parts: list[str]) -> bool:
     return False
 
 
-def _from_state(rel: str, projects: dict[str, core.Project]) -> str | None:
+def _from_state(rel: str, projects: dict[str, core.Project], team: bool = False) -> str | None:
     """Where a stored file goes on this machine (None: not here)."""
     h = core.home()
     parts = rel.split("/")
-    if not allowed(parts):
+    if not allowed(parts, team):
         return None
     if parts[:2] == ["claude", "global"] and len(parts) > 3 and parts[2] == "claude":
         return os.path.join(h, "." + parts[2], *parts[3:])
@@ -145,18 +166,56 @@ def _key() -> bytes | None:
         return None
 
 
-def push(quiet: bool = False) -> None:
+def groups() -> list[tuple[core.Instance, list[core.Project]]]:
+    """The known projects by state instance, the personal one first (always, for ~/.claude).
+    A project whose binding is wrong goes nowhere until it is fixed."""
+    core.use(core.PERSONAL)
     core.ensure_state()
-    projects = core.known_projects()
+    by: dict[str | None, list[core.Project]] = {None: []}
+    for p in core.known_projects():
+        try:
+            team = core.instance_for(p).team
+        except core.Fail as e:
+            say(f"claude: {p.name} not synced: {e}")
+            continue
+        by.setdefault(team, []).append(p)
+    return [(core.PERSONAL, by.pop(None))] + [(core.Instance(t), ps) for t, ps in sorted(by.items())]
+
+
+def _each(fn, quiet: bool) -> None:
+    for inst, projects in groups():
+        core.use(inst)
+        try:
+            fn(inst, projects, quiet)
+        except core.Fail as e:
+            if not inst.team:
+                raise
+            say(f"claude: team {inst.team}: {e}")   # the personal state is already done
+        finally:
+            core.use(core.PERSONAL)
+
+
+def push(quiet: bool = False) -> None:
+    _each(_push, quiet)
+
+
+def pull(quiet: bool = False) -> None:
+    _each(_pull, quiet)
+
+
+def _push(inst: core.Instance, projects: list[core.Project], quiet: bool) -> None:
+    team = bool(inst.team)
+    if team:   # groups() pulled the personal state already
+        core.ensure_state()
     sync = core.load_sync()
     key = _key()
-    if key and not os.environ.get("CLAUDE_CODE_REMOTE") and not core.CI:
+    if key and not team and not os.environ.get("CLAUDE_CODE_REMOTE") and not core.CI:
         try:
             core.vouch_self(key)
         except Exception as e:   # the memory sync below must still happen
             say(f"claude: devcloud not vouched for ({e})")
     changed, conflicts = [], []
-    for rel, local in sorted(pairs(projects).items()):
+    for rel, local in sorted(pairs(projects, team).items()):
         stored = os.path.join(core.STATE, *rel.split("/"))
         lh, sh = core.file_sha(local), core.file_sha(stored)
         what = core.decide(lh, sync.get(rel), sh)
@@ -181,19 +240,22 @@ def push(quiet: bool = False) -> None:
     for c in conflicts:
         say(f"conflict (changed here and elsewhere; dc claude pull, merge, delete the .dc-remote): {c}")
     if not quiet or changed:
-        say(f"claude push: {len(changed)} file(s) stored, {len(conflicts)} conflict(s)")
+        say(f"claude push{f' ({inst.team})' if team else ''}: {len(changed)} file(s) stored, "
+            f"{len(conflicts)} conflict(s)")
 
 
-def pull(quiet: bool = False) -> None:
-    core.ensure_state()
-    projects = {p.name: p for p in core.known_projects()}
+def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) -> None:
+    team = bool(inst.team)
+    if team:   # groups() pulled the personal state already
+        core.ensure_state()
+    projects = {p.name: p for p in project_list}
     sync = core.load_sync()
     key = _key()
     base = os.path.join(core.STATE, "claude")
     written, conflicts, code, unsigned = 0, 0, [], []
     for rel in sorted("claude/" + r for r in _walk(base, ".") if not SKIP.search(r)):
         rel = rel.replace("claude/./", "claude/")
-        local = _from_state(rel, projects)
+        local = _from_state(rel, projects, team)
         if not local:
             continue
         stored = os.path.join(core.STATE, *rel.split("/"))
@@ -224,7 +286,8 @@ def pull(quiet: bool = False) -> None:
             conflicts += 1
     core.save_sync(sync)
     if not quiet or written or conflicts:
-        say(f"claude pull: {written} file(s) updated, {conflicts} conflict(s)")
+        say(f"claude pull{f' ({inst.team})' if team else ''}: {written} file(s) updated, "
+            f"{conflicts} conflict(s)")
     if code:   # hooks, tools, settings: always shown
         say(f"claude pull: code from the state repo (hooks, tools): {', '.join(code)}")
     if unsigned:   # stored by something without the age key: never applied

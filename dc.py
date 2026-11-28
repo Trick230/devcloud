@@ -13,6 +13,12 @@
   dc key                    prints the age key (to copy to another machine or a cloud
                             environment's DC_AGE_KEY)
   dc key rotate             a new age key, every secret in the state repo re-encrypted to it
+  dc key [rotate] --team ORG    the same for a team's key
+
+  dc team init ORG          a team's state repo (<org>/devcloud-state) and key, once
+  dc team join ORG [KEYFILE|-]  this machine joins it (the key from a member, or DC_TEAM_KEY_<ORG>)
+  dc team bind|unbind ORG   the current project uses the team's state (writes .devcloud.json:
+                            commit it; each member binds once) / its personal state again
 
   dc secrets pull|push      the project's .env <-> the state repo (lines after `# dc: local`
                             stay here); --force on a conflict
@@ -64,7 +70,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from devcloud import account, claude, core, drive, gpu, run, secrets, session, web  # noqa: E402
+from devcloud import account, claude, core, drive, gpu, run, secrets, session, team, web  # noqa: E402
 from devcloud.core import Fail, say  # noqa: E402
 
 
@@ -135,6 +141,9 @@ def check() -> int:
     st = os.path.isdir(os.path.join(core.STATE, ".git"))
     print(f"state    : {core.STATE if st else 'not cloned (dc setup)'}")
     print(f"age key  : {ok(os.path.isfile(core.KEY) or os.environ.get('DC_AGE_KEY'))}")
+    for t in core.joined():
+        print(f"team     : {t.team} (key {ok(os.path.isfile(t.key) or os.environ.get(t.key_env))}"
+              f", bound: {', '.join(t.bound()) or 'none'})")
     if st and (os.path.isfile(core.KEY) or os.environ.get("DC_AGE_KEY")):
         core.ensure_key()
         g = secrets.parse(secrets.state_text(secrets.GLOBAL) or "")
@@ -173,10 +182,19 @@ def main(argv: list[str]) -> int:
             sys.stdout.write(web.env_text())
             return 0
         if cmd == "key":
+            if "--team" in rest:
+                i = rest.index("--team")
+                if i + 1 >= len(rest):
+                    raise Fail("dc key [rotate] --team ORG")
+                org = core.check_org(rest[i + 1])
+                if org not in [t.team for t in core.joined()]:
+                    raise Fail(f"this machine has not joined {org}")
+                core.use(core.Instance(org))
+                rest = rest[:i] + rest[i + 2:]
             if rest[:1] == ["rotate"]:
                 n = len(core.rotate_key())
                 say(f"new age key in {core.KEY}, {n} file(s) re-encrypted and pushed. Update "
-                    "DC_AGE_KEY in every web environment (dc web-env), the other machines' "
+                    f"{core.INSTANCE.key_env} in every web environment (dc web-env), the other machines' "
                     "key files and your safe copy")
                 return 0
             sys.stdout.write(core.read(core.KEY).decode())
@@ -188,7 +206,36 @@ def main(argv: list[str]) -> int:
             t = unittest.defaultTestLoader.discover(os.path.join(core.ROOT, "tests"))
             return 0 if unittest.TextTestRunner(verbosity=2).run(t).wasSuccessful() else 1
 
+        if cmd in ("secrets", "drive", "report", "gpu", "run", "brief", "trust") and not core.CI:
+            core.use(core.instance_for(core.project()))   # a team project: the team's state
+            glob = (cmd == "drive" and rest[:1] == ["login"]) or (cmd == "secrets" and "--global" in rest)
+            t = core.INSTANCE.team
+            if t and glob and "--team" not in rest:
+                raise Fail(f"this project uses the team {t}'s state, which every member reads: add "
+                           "--team to write the team's global secrets, or run it outside the project")
+            rest = [x for x in rest if x != "--team"] if glob else rest
+            if t and cmd == "trust":
+                say(f"trust: the team {t}'s state")
         ap = argparse.ArgumentParser(prog=f"dc {cmd}")
+        if cmd == "team":
+            ap.add_argument("action", choices=["init", "join", "bind", "unbind"])
+            ap.add_argument("org")
+            ap.add_argument("keyfile", nargs="?")
+            a = ap.parse_args(rest)
+            if a.action == "init":
+                team.init(a.org)
+            elif a.action == "join":
+                team.join(a.org, a.keyfile)
+            elif a.action == "bind":
+                p = core.need_project()
+                if team.bind(p, a.org):
+                    say(f"{p.name} bound to {a.org}: commit and push {core.PROJECT_FILE}")
+                else:
+                    say(f"{p.name} bound to {a.org} on this machine")
+            else:
+                team.unbind(core.need_project(), a.org)
+                say(f"unbound; remove {core.PROJECT_FILE} from the project too, or it stops dc")
+            return 0
         if cmd == "account":
             ap.add_argument("action", nargs="?", default="list", choices=["list", "save", "use", "next"])
             ap.add_argument("name", nargs="?")

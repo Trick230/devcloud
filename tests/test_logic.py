@@ -182,6 +182,47 @@ class Claude(unittest.TestCase):
                     "claude/memory/../x/y", "claude/projects/P/.claude/settings.local.json", "secrets/x"):
             self.assertFalse(claude.allowed(bad.split("/")), bad)
 
+    def test_team_pairs(self):
+        # a team instance never gets ~/.claude, settings, CLAUDE.local.md or code (tests 2 and 4)
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        try:
+            root = os.path.join(tmp, "proj")
+            files = [".claude/agents/a.md", ".claude/settings.json", ".claude/settings.local.json",
+                     ".claude/hooks/x.sh", ".claude/tools/t.py", ".agents/notes.md", "CLAUDE.md",
+                     "CLAUDE.local.md"]
+            for f in files:
+                core.write(os.path.join(root, *f.split("/")), b"x")
+            core.write(os.path.join(tmp, ".claude", "CLAUDE.md"), b"global")
+            p = core.Project(root, "P", None)
+            with unittest.mock.patch.object(core, "home", return_value=tmp):
+                mem = os.path.join(tmp, ".claude", "projects", claude.slug(root), "memory")
+                core.write(os.path.join(mem, "MEMORY.md"), b"m")
+                personal, team = claude.pairs([p]), claude.pairs([p], team=True)
+            self.assertIn("claude/global/claude/CLAUDE.md", personal)
+            self.assertIn("claude/projects/P/CLAUDE.local.md", personal)
+            self.assertEqual(sorted(team), ["claude/memory/P/MEMORY.md", "claude/projects/P/.agents/notes.md",
+                                            "claude/projects/P/.claude/agents/a.md"])
+        finally:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_team_allowed(self):
+        # what a teammate stored that runs code is never written here, signed or not (test 3)
+        for ok in ("claude/memory/P/MEMORY.md", "claude/projects/P/.claude/agents/a.md",
+                   "claude/projects/P/.agents/x.md"):
+            self.assertTrue(claude.allowed(ok.split("/"), team=True), ok)
+        for bad in ("claude/global/claude/CLAUDE.md", "claude/global/claude/tools/dc-hook.sh",
+                    "claude/os/windows/claude/settings.json", "claude/projects/P/CLAUDE.md",
+                    "claude/projects/P/CLAUDE.local.md", "claude/projects/P/.claude/settings.json",
+                    "claude/projects/P/.claude/settings.local.json", "claude/projects/P/.claude/hooks/x.sh",
+                    "claude/projects/P/.claude/tools/x.py", "claude/memory/P/hooks/x.sh"):
+            self.assertFalse(claude.allowed(bad.split("/"), team=True), bad)
+        projects = {"P": core.Project("/r", "P", None)}
+        with unittest.mock.patch.object(claude, "_tracked", return_value=frozenset()):
+            self.assertIsNone(claude._from_state("claude/projects/P/.claude/settings.json", projects, team=True))
+            self.assertIsNotNone(claude._from_state("claude/projects/P/.claude/settings.json", projects))
+
     def test_runs_code(self):
         for rel in ("claude/global/claude/settings.json", "claude/global/claude/tools/dc-hook.sh",
                     "claude/projects/P/.claude/hooks/x.py"):
@@ -557,6 +598,85 @@ class Instances(unittest.TestCase):
             self.declare(text)
             with self.assertRaises(core.Fail):
                 core.instance_for(self.p)
+
+    def test_bind(self):
+        from devcloud import team
+        with self.assertRaisesRegex(core.Fail, "not joined"):
+            team.bind(self.p, "foreshock-grid")
+        self.join("foreshock-grid")
+        self.assertTrue(team.bind(self.p, "foreshock-grid"))   # wrote .devcloud.json
+        self.assertEqual(core.declared_team(self.proj), "foreshock-grid")
+        self.assertEqual(core.instance_for(self.p).team, "foreshock-grid")
+        self.assertFalse(team.bind(self.p, "foreshock-grid"))  # a member binding the committed file
+        self.join("other")
+        with self.assertRaisesRegex(core.Fail, "names the team"):
+            team.bind(self.p, "other")
+        team.unbind(self.p, "foreshock-grid")
+        with self.assertRaisesRegex(core.Fail, "not bound"):
+            core.instance_for(self.p)
+
+    def test_names(self):
+        self.declare('{"state": "Foreshock-Grid/devcloud-state"}')   # GitHub ignores case
+        self.assertEqual(core.declared_team(self.proj), "foreshock-grid")
+        self.assertEqual(core.Instance("Foreshock-Grid").dir, os.path.join(core.TEAMS, "foreshock-grid"))
+        for bad in ("foo\n", "-foo", "a/b", "..", ""):
+            with self.assertRaises(core.Fail):
+                core.check_org(bad)
+        self.declare('{"state": "foo\\n/devcloud-state"}')
+        with self.assertRaises(core.Fail):
+            core.declared_team(self.proj)
+
+    def test_join_undo(self):
+        # a failed join takes back the clone and key only, not a token put there first
+        from devcloud import team
+        inst = core.Instance("foreshock-grid")
+        core.write(inst.token, b"t\n")
+        saved = core.INSTANCE
+        try:
+            with unittest.mock.patch.object(core, "ensure_state", side_effect=core.Fail("no")), \
+                    unittest.mock.patch.object(core, "restrict"):
+                with self.assertRaises(core.Fail):
+                    team.join("foreshock-grid", self.key_file())
+        finally:
+            core.use(saved)
+        self.assertTrue(os.path.isfile(inst.token))
+        self.assertFalse(os.path.exists(inst.key))
+
+    def key_file(self):
+        path = os.path.join(self.tmp, "k.txt")
+        core.write(path, b"# public key: age1x\nAGE-SECRET-KEY-1XYZ\n")
+        return path
+
+    def test_register_personal_only(self):
+        self.declare('{"state": "foreshock-grid/devcloud-state"}')
+        with unittest.mock.patch.object(core, "commit_state") as commit, \
+                unittest.mock.patch.object(core, "write") as write:
+            core.register(self.p)
+            saved = core.INSTANCE
+            try:
+                core.use(core.Instance("foreshock-grid"))
+                os.remove(os.path.join(self.proj, core.PROJECT_FILE))
+                core.register(self.p)       # never into a team's projects.json
+            finally:
+                core.use(saved)
+        commit.assert_not_called()
+        write.assert_not_called()
+
+    def test_team_token(self):
+        saved = core.INSTANCE
+        try:
+            inst = self.join("foreshock-grid")
+            core.write(inst.token, b"team-token\n")
+            env = {"DC_GH_TOKEN": "mine", "DC_GH_STATE_TOKEN": "my-state"}
+            with unittest.mock.patch.dict(os.environ, env):
+                self.assertEqual(core.gh_env(True)["GH_TOKEN"], "my-state")
+                core.use(inst)
+                self.assertEqual(core.gh_env()["GH_TOKEN"], "team-token")
+                self.assertEqual(core.gh_env(True)["GH_TOKEN"], "team-token")
+                with unittest.mock.patch.dict(os.environ, {"DC_GH_STATE_TOKEN_FORESHOCK_GRID": "ts"}):
+                    self.assertEqual(core.gh_env(True)["GH_TOKEN"], "ts")
+        finally:
+            core.use(saved)
 
     def test_use(self):
         saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)

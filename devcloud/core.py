@@ -326,7 +326,7 @@ def gh_env(state: bool = False) -> dict:
     (DC_GH_STATE_TOKEN), so DC_GH_TOKEN there needs no Contents write on any repo."""
     env = dict(os.environ, GH_CONFIG_DIR=os.path.join(DC, "gh"), GH_PROMPT_DISABLED="1",
                NO_COLOR="1", GIT_TERMINAL_PROMPT="0")
-    t = (os.environ.get(INSTANCE.token_env) if state else None) or gh_token()
+    t = (os.environ.get(INSTANCE.token_env) if state else None) or INSTANCE.gh_token() or gh_token()
     if t:
         env["GH_TOKEN"] = t
     return env
@@ -363,7 +363,10 @@ def git(*args: str, cwd: str | None = None, capture: bool = True, check: bool = 
         input: bytes | None = None) -> subprocess.CompletedProcess:
     """git with the devcloud token as credentials (never written into a remote URL)."""
     state = cwd == STATE or STATE in args
-    return run(["git", "-c", "credential.helper=", "-c", f"credential.{GH}.helper={GIT_HELPER}", *args],
+    # the state repo's files are signed byte for byte: a system core.autocrlf=true (Git for
+    # Windows) would check out another machine's LF file as CRLF and void its signature
+    eol = ["-c", "core.autocrlf=false"] if state else []
+    return run(["git", *eol, "-c", "credential.helper=", "-c", f"credential.{GH}.helper={GIT_HELPER}", *args],
                cwd=cwd, capture=capture, check=check, input=input, env=gh_env(state))
 
 
@@ -390,11 +393,12 @@ def state_repo() -> str:
 # `dc team bind` writes: a .devcloud.json a pull brings in cannot move a project by itself.
 TEAMS = os.path.join(DC, "teams")
 PROJECT_FILE = ".devcloud.json"
-ORG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")   # a GitHub login
+ORG_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,37}[a-z0-9])?")   # a GitHub login, lower case (fullmatch)
 
 
 class Instance:
     def __init__(self, team: str | None = None, base: str | None = None):
+        team = team.lower() if team else None   # GitHub names ignore case, Windows paths too
         self.team = team              # the organisation, None for the personal instance
         d = base or (os.path.join(TEAMS, team) if team else DC)
         self.dir = d
@@ -407,17 +411,40 @@ class Instance:
         suffix = "_" + team.upper().replace("-", "_") if team else ""
         self.key_env = f"DC_TEAM_KEY{suffix}" if team else "DC_AGE_KEY"
         self.token_env = f"DC_GH_STATE_TOKEN{suffix}"
+        self.gh_env = f"DC_GH_TOKEN{suffix}" if team else ""
+        self.token = os.path.join(d, "gh-token") if team else ""
+
+    def gh_token(self) -> str | None:
+        """A team's own GitHub token (a fine-grained one covers a single owner: the
+        organisation's repos need theirs); None for the personal instance or without one."""
+        if not self.team:
+            return None
+        try:
+            return os.environ.get(self.gh_env) or read(self.token).decode().strip() or None
+        except OSError:
+            return None
+
+    def bindings(self) -> dict[str, str]:
+        """{repo (owner/name, lower case): its path here} of what `dc team bind` tied to this
+        team on this machine (the paths stay here: the team's state never holds them)."""
+        try:
+            d = json.loads(read(os.path.join(self.dir, "bound.json")))
+        except (OSError, ValueError):
+            return {}
+        if isinstance(d, list):
+            d = {r: "" for r in d}
+        return {str(r).lower(): str(v) for r, v in d.items()} if isinstance(d, dict) else {}
 
     def bound(self) -> list[str]:
-        """The repos (owner/name, lower case) `dc team bind` tied to this team on this machine."""
-        try:
-            return [r.lower() for r in json.loads(read(os.path.join(self.dir, "bound.json")))]
-        except (OSError, ValueError, TypeError, AttributeError):
-            return []
+        return sorted(self.bindings())
 
-    def bind(self, repo: str) -> None:
-        repos = sorted(set(self.bound()) | {repo.lower()})
-        write(os.path.join(self.dir, "bound.json"), json.dumps(repos, indent=1).encode())
+    def bind(self, repo: str, path: str = "", on: bool = True) -> None:
+        d = self.bindings()
+        if on:
+            d[repo.lower()] = path
+        else:
+            d.pop(repo.lower(), None)
+        write(os.path.join(self.dir, "bound.json"), json.dumps(d, indent=1, sort_keys=True).encode())
 
 
 PERSONAL = Instance()
@@ -425,9 +452,9 @@ INSTANCE = PERSONAL
 
 
 def check_org(org: str) -> str:
-    if not ORG_RE.match(org or ""):
+    if not ORG_RE.fullmatch((org or "").lower()):
         raise Fail(f"{org!r} is not a GitHub organisation name")
-    return org
+    return org.lower()
 
 
 def joined() -> list[Instance]:
@@ -436,7 +463,7 @@ def joined() -> list[Instance]:
         names = sorted(os.listdir(TEAMS))
     except OSError:
         return []
-    return [Instance(n) for n in names if ORG_RE.match(n) and os.path.isdir(os.path.join(TEAMS, n, "state"))]
+    return [Instance(n) for n in names if ORG_RE.fullmatch(n) and os.path.isdir(os.path.join(TEAMS, n, "state"))]
 
 
 def declared_team(root: str) -> str | None:
@@ -450,9 +477,9 @@ def declared_team(root: str) -> str | None:
     except (OSError, ValueError, AttributeError):
         raise Fail(f"{path}: not a JSON object") from None
     org, _, name = state.partition("/") if isinstance(state, str) else ("", "", "")
-    if name != "devcloud-state" or not ORG_RE.match(org):
+    if name != "devcloud-state" or not ORG_RE.fullmatch(org.lower()):
         raise Fail(f'{path}: "state" must be "<org>/devcloud-state" (it is {state!r})')
-    return org
+    return org.lower()
 
 
 def instance_for(p: "Project | None") -> Instance:
@@ -573,7 +600,7 @@ def ensure_state() -> None:
     if os.path.isdir(os.path.join(STATE, ".git")):
         pull_state()
         return
-    if not gh_token():
+    if not gh_env(True).get("GH_TOKEN"):
         # without a token "repo view" fails for an existing private repo too
         raise Fail("no GitHub token: set DC_GH_TOKEN or run dc setup")
     repo = state_repo()
@@ -675,6 +702,8 @@ def only_recipient(keys: list[str], pub: str | None = None) -> str:
 def ensure_key() -> None:
     env_key = os.environ.get(INSTANCE.key_env, "").strip()
     have_rec = os.path.isfile(recipients())
+    if INSTANCE.team and not have_rec:   # `dc team init` writes it; a joiner never adopts its own key
+        raise Fail(f"{INSTANCE.repo} has no recipients.txt: not made by `dc team init`")
     if env_key and (not os.path.isfile(KEY) or env_key not in read(KEY).decode()):
         # the environment replaces a key file only when the state repo takes its key (a restored
         # web VM after a rotation), never a newer key with a stale variable
@@ -933,8 +962,14 @@ def registry() -> dict:
 
 
 def register(p: Project) -> None:
-    """Remembers where the project lives on this OS (not for sandboxes or CI)."""
-    if EPHEMERAL:
+    """Remembers where the project lives on this OS (not for sandboxes or CI), in the personal
+    registry only: a team project's path stays in its local binding (bound.json)."""
+    if EPHEMERAL or INSTANCE.team:
+        return
+    try:
+        if declared_team(p.root) is not None:
+            return
+    except Fail:
         return
     reg = registry()
     e = reg.setdefault(p.name, {})
@@ -959,4 +994,10 @@ def known_projects() -> list[Project]:
         if name not in seen and path and os.path.isdir(path):
             res.append(Project(path, name, e.get("repo")))
             seen.add(name)
+    for inst in joined():   # team projects, from this machine's bindings
+        for path in sorted(inst.bindings().values()):
+            tp = project(path) if path and os.path.isdir(path) else None
+            if tp and tp.name not in seen:
+                res.append(tp)
+                seen.add(tp.name)
     return res
