@@ -101,7 +101,8 @@ Every command group, accounts, and the Claude Code web environment setup:
    manifests, agent files and session claims; every machine clones it into `.dc/state`. An
    organisation's repos use its team's `<org>/devcloud-state` instead, once the machine joined.
 2. **Hooks:** Claude Code session hooks pull the state at start, push it after every answer,
-   and bring a web session's `claude/*` branch into the PC's branch. In a team project they also
+   and tell the PC's agent about a web session's new `claude/*` work, which you read and
+   merge (never merged by itself). In a team project they also
    pull before each message and pass the other members' news to the agent.
 3. **Jobs:** `dc init` adds a workflow that calls devcloud's reusable `run.yml`; `dc run`
    dispatches it on the pushed commit, with the project's secrets in one Actions secret.
@@ -123,9 +124,10 @@ Every command group, accounts, and the Claude Code web environment setup:
   and devcloud (Contents read, Actions and Secrets read/write) and one for the state repo only.
 - Code is vouched for: a web session fast-forwards devcloud only to commits a PC signed (with
   its own signing key, `.dc/pc-signer`, which never goes to a web session; the environment
-  pins its public half in `DC_PC_SIGNER`), and the PC brings in a web session's `claude/*`
-  branch only when that session vouched for it. A leaked token cannot push code that then
-  runs on a machine.
+  pins its public half in `DC_PC_SIGNER`). The PC never merges a web session's `claude/*`
+  branch by itself: its agent shows you the commits, and they come in only with your OK (one
+  the session did not vouch for is flagged as pushed with the token alone). A leaked token or
+  a compromised web session cannot push code that then runs on a machine unread.
 - Recommended: a branch ruleset on each repo's main branch (no force-push, no deletion).
 - A project's Actions secret holds only the global groups it names in `DC_GLOBAL`. Workflows
   from forks never get it.

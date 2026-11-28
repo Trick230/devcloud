@@ -334,7 +334,8 @@ def vouch_web(p: core.Project) -> None:
 
 
 def branches(root: str, trusted=lambda sha: True, own=lambda b: True) -> list[str]:
-    """A PC's checked-out branch fast-forwarded to origin/claude/* (web work); diverged ones reported;
+    """A PC's checked-out branch and origin/claude/* (web work): new work reported for the user to
+    read and merge (never merged by itself), diverged ones reported;
     the ones whose work is already in the pushed branch deleted from origin (the PC can, the web can't).
     trusted(sha): a web session holding the age key vouched for that commit (see vouch_web); anyone
     with the GitHub token alone can push a claude/* branch, so one bringing in any other commit is
@@ -371,12 +372,11 @@ def branches(root: str, trusted=lambda sha: True, own=lambda b: True) -> list[st
                         f"or delete it: git push origin --delete {b.removeprefix('origin/')}")
             continue
         if g("merge-base", "--is-ancestor", "HEAD", b).returncode == 0:
-            r = g("merge", "-q", "--ff-only", b)
-            if r.returncode == 0:
-                msgs.append(f"{head} fast-forwarded to {b} ({n} commit(s) from a web session; not pushed yet).")
-                continue
-            msgs.append(f"{b} has {n} commit(s) from a web session; the fast-forward of {head} failed "
-                        f"(local changes in the way?): {(r.stderr or b'').decode(errors='replace').strip()[-200:]}")
+            # never by itself: a web session holds the age key, so its vouch alone cannot keep a
+            # compromised sandbox's code from running here at the next build
+            msgs.append(f"{b}: {n} commit(s) from a web session, not merged: web work reaches {head} "
+                        f"only after the user has read it. Show them `git --no-pager log --stat HEAD..{b}` "
+                        f"(the full diff if they ask); with their OK: git merge --ff-only {b}")
         else:
             picks = core.out(g("log", "--format=%h %s", "--right-only", "--cherry-pick", "-n", "6",
                                f"HEAD...{b}")).splitlines()

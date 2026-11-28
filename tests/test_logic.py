@@ -757,10 +757,12 @@ class Session(unittest.TestCase):
             self.assertEqual(len(msgs), 1)
             self.assertIn("vouched", msgs[0])
             self.assertFalse(os.path.exists(os.path.join(pc, "web1")))
-            msgs = session.branches(pc)
+            msgs = session.branches(pc)                                     # vouched: still the user's call
             self.assertEqual(len(msgs), 1)
-            self.assertIn("fast-forwarded to origin/claude/a", msgs[0])
-            self.assertTrue(os.path.exists(os.path.join(pc, "web1")))
+            self.assertIn("not merged", msgs[0])
+            self.assertIn("git merge --ff-only origin/claude/a", msgs[0])
+            self.assertFalse(os.path.exists(os.path.join(pc, "web1")))
+            sh("merge", "-q", "--ff-only", "origin/claude/a", cwd=pc)       # after reading it
             self.assertEqual(session.branches(pc), [])                      # nothing new
             commit(pc, "pc1")
             commit(w, "web2")

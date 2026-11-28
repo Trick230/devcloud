@@ -174,7 +174,8 @@ dc key rotate --team ORG       # a new team key, after a member leaves (members 
 - **Sessions.** Each member has a claim of their own (`sessions/<project>/<login>.json`). At
   SessionStart the agent hears who else is working ("ana (web, branch claude/x) 12 min ago")
   and reads their live notes; the two-sessions warning is only for your own other session. A
-  PC brings in only its own member's `claude/*` branches; the others' go through review.
+  PC reports only its own member's `claude/*` branches (merged after you read them); the
+  others' go through review.
   Hand-offs are `handoff-<login>.md`.
 - **Web.** Add `DC_TEAM_KEY_<ORG>` and `DC_GH_STATE_TOKEN_<ORG>` (a token for
   `<org>/devcloud-state` only, read from `.dc/teams/<org>/state-token`) to the environment;
