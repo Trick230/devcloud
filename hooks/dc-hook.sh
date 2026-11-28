@@ -117,8 +117,7 @@ $proj$fix"
     [ -f "$DC" ] && [ -n "$sid" ] || exit 0
     set -- "$D"/.dc/teams/*/state
     [ -d "$1" ] || env | grep -q '^DC_TEAM_KEY_' || exit 0
-    top=$(git rev-parse --show-toplevel 2>/dev/null) || exit 0
-    (cd "$top" && "$DC" session prompt "$sid" </dev/null 2>/dev/null) ;;
+    session_all prompt ;;   # a web session in a parent folder: each of its repos
   push)  ( { dcsync_all push; session_all beat; } </dev/null >/dev/null 2>&1 & ) ;;   # Windows Stop hook: memory to the state repo after each reply, in the background
   limit)   # StopFailure: log the error (which type a usage limit really is); on a rate limit, a
            # desktop notification naming the next saved account (dc account)

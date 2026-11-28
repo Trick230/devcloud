@@ -405,7 +405,16 @@ def leave(org: str) -> None:
     if others:
         raise Fail(f"{', '.join(others)} still bound to {inst.team} here: `dc team unbind "
                    f"{inst.team}` in each (and remove its {core.PROJECT_FILE}) first")
-    remove_tree(inst.dir)
+    prev = core.INSTANCE
+    core.use(inst)
+    try:
+        core.lock_state()   # a hook's pull or push half-way would recreate what this removes
+    finally:
+        core.use(prev)
+    for name in os.listdir(inst.dir):
+        path = os.path.join(inst.dir, name)
+        if path != inst.lock:   # held until exit: a waiting dc then finds the team left
+            remove_tree(path) if os.path.isdir(path) else os.remove(path)
     core.write(os.path.join(inst.dir, "left"), b"")
     say(f"left {inst.team} on this machine. You still know its key: ask a member to run "
         f"`dc key rotate --team {inst.team}` and to remove your access to {inst.repo}")
