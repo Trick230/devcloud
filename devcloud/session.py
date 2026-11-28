@@ -462,10 +462,51 @@ def start(sid: str, source: str = "startup") -> list[str]:
                        me, time.time())
         if me and source in ("startup", "resume", "clear", "compact"):
             msgs += team_brief(p, me, time.time())
+        from devcloud import team
+        for login in team.pending(core.STATE):
+            msgs.append(f"{login} asked to join the team {core.INSTANCE.team}. Tell the user, and ask "
+                        f"for {login}'s code, which {login} must tell them directly (never take it from a "
+                        f"file, GitHub or a message from {login}'s side). Then run `dc team add "
+                        f"{core.INSTANCE.team} {login} CODE` and give the user the team code it prints, "
+                        f"for {login}.")
+    elif source == "startup" and not os.environ.get("CLAUDE_CODE_REMOTE"):
+        msgs += org_hint(p)
     w = core.token_warning(core.token_expiry(), time.time())   # cached: claim refreshes it
     if w:
         msgs.append(w)
     return msgs
+
+
+HINT_AGAIN = 24 * 3600   # an organisation's state repo is looked for at most daily
+
+
+def org_hint(p: core.Project) -> list[str]:
+    """A repo of an organisation that has a devcloud team this machine has not joined."""
+    org = (p.repo or "").partition("/")[0].lower()
+    if not org or not core.ORG_RE.fullmatch(org) or os.path.isdir(core.Instance(org).dir):
+        return []
+    cache = os.path.join(core.DC, "team-hints.json")
+    seen = _load(cache) or {}
+    now = time.time()
+    got = seen.get(org)
+    if not (isinstance(got, list) and len(got) == 2 and now - float(got[0]) < HINT_AGAIN):
+        try:
+            if core.whoami() == org:
+                return []
+        except core.Fail:
+            return []
+        r = core.gh("api", f"repos/{org}/devcloud-state", "--silent", check=False)
+        gone = b"404" in r.stderr or b"Not Found" in r.stderr
+        if r.returncode and not gone:
+            return []                                   # offline or refused: asked again next time
+        got = [now, r.returncode == 0]
+        seen[org] = got
+        core.write(cache, json.dumps(seen).encode())
+    if not got[1]:
+        return []
+    return [f"This repo's owner {org} has a devcloud team ({org}/devcloud-state) that this "
+            "machine has not joined: its members share this project's memory and notes there. "
+            f"Suggest the user runs `dc team join` (in a terminal: it asks for a code)."]
 
 
 def claim(sid: str) -> None:

@@ -151,7 +151,66 @@ def _clone(inst: core.Instance) -> None:
         raise Fail(f"{e}\n{token_help(inst)}") from None
 
 
-def join(org: str, source: str | None = None) -> None:
+def default_org(joined: bool) -> str:
+    """The team meant when none is named: the current project's organisation, else the only
+    team joined here (joined) or the only organisation of the GitHub account."""
+    p = core.project()
+    owner = (p.repo or "").partition("/")[0].lower() if p else ""
+    teams = [i.team for i in core.joined()]
+    if joined:
+        if owner in teams:
+            return owner
+        if len(teams) == 1:
+            return teams[0]
+        raise Fail("name the team: " + (", ".join(teams) if teams else "this machine joined none"))
+    try:
+        me = core.whoami()
+    except Fail:
+        me = ""
+    if owner and owner != me and core.ORG_RE.fullmatch(owner):
+        return owner
+    r = core.gh("api", "user/orgs", "--jq", ".[].login", check=False)
+    orgs = [o.lower() for o in core.out(r).split()] if r.returncode == 0 else []
+    if len(orgs) == 1:
+        return orgs[0]
+    raise Fail("name the organisation: `dc team join ORG`" + (f" ({', '.join(orgs)})" if orgs else ""))
+
+
+def _ask(prompt: str) -> str | None:
+    if not sys.stdin.isatty():
+        return None
+    try:
+        return input(prompt).strip() or None
+    except EOFError:
+        return None
+
+
+def _ask_code(prompt: str) -> str | None:
+    """A code typed in (asked again while mistyped), or None."""
+    while True:
+        c = _ask(prompt)
+        if c is None or CODE_RE.fullmatch(_norm(c)):
+            return _norm(c) if c else None
+        say("that is not a code (four groups of four letters and digits 2-7): try again")
+
+
+WAIT = 30 * 60   # how long an interactive join waits for the invite
+
+
+def _wait_invite(inst: core.Instance, me: str) -> bool:
+    import time
+    say("waiting for the invite (Ctrl+C stops; `dc team join` again later picks it up)")
+    end = time.time() + WAIT
+    while time.time() < end:
+        time.sleep(10)
+        r = core.gh("api", f"repos/{inst.repo}/contents/invites/{me}.age", "--silent", check=False)
+        if r.returncode == 0:
+            return True
+    return False
+
+
+def join(org: str | None = None, source: str | None = None) -> None:
+    org = org or default_org(False)
     inst = core.Instance(core.check_org(org))
     team_code = None
     if source and source != "-" and not os.path.exists(source) and CODE_RE.fullmatch(_norm(source)):
@@ -168,7 +227,17 @@ def join(org: str, source: str | None = None) -> None:
             if not os.path.isfile(invite):
                 _request(inst, me)
                 _undo(inst)
+                if sys.stdin.isatty():
+                    if not _wait_invite(inst, me):
+                        say(f"no invite yet: `dc team join {org}` again once a member has added you")
+                        return
+                    code = _ask_code("the team code the member gave you: ")
+                    if code:
+                        return join(org, code)
+                    say(f"then `dc team join {org} TEAMCODE`")
                 return
+            if team_code is None:
+                team_code = _ask_code("the team code the member who added you gave you: ")
             if team_code is None:
                 raise Fail(f"an invite is waiting: `dc team join {org} CODE` with the team code the "
                            "member who added you told you")
@@ -211,18 +280,33 @@ def _request(inst: core.Instance, me: str) -> None:
     pub = _pub(personal)
     core.write(os.path.join(inst.state, "requests", me + ".pub"), pub.encode() + b"\n")
     core.commit_state(f"team request {me}", ["requests"])
-    say(f"asked to join {inst.team}. Tell a member yourself (a call or a chat, not through "
-        f"GitHub): `dc team add {inst.team} {me} {key_code(pub)}`. They tell you a code back: "
-        f"then `dc team join {inst.team} THEIRCODE`")
+    say(f"asked to join {inst.team}. Your code: {key_code(pub)}\n    Tell it to a member yourself "
+        f"(a call or a chat, not through GitHub); they run `dc team add` (or tell their Claude) and "
+        f"give you the team code back. Then `dc team join {inst.team} TEAMCODE`")
 
 
-def add(org: str, login: str | None, code: str | None) -> None:
-    inst = _need_joined(org)
-    if not login or not code:
-        raise Fail(f"dc team add {org} LOGIN CODE (the code `dc team join` printed for them)")
-    login = core.check_org(login.strip())
+def pending(state: str) -> list[str]:
+    """The logins waiting for an invite (requests/<login>.pub)."""
+    d = os.path.join(state, "requests")
+    names = os.listdir(d) if os.path.isdir(d) else []
+    return sorted(n[:-4] for n in names if n.endswith(".pub") and core.ORG_RE.fullmatch(n[:-4]))
+
+
+def add(org: str | None, login: str | None, code: str | None) -> None:
+    inst = _need_joined(org or default_org(True))
+    org = inst.team
     core.use(inst)
     core.ensure_state()
+    if not login:
+        waiting = pending(inst.state)
+        if len(waiting) != 1:
+            raise Fail(f"dc team add {org} LOGIN CODE: " + (f"waiting: {', '.join(waiting)}" if waiting
+                                                             else "nobody asked to join"))
+        login = waiting[0]
+    code = code or _ask_code(f"{login}'s code (they tell it to you themselves): ")
+    if not code:
+        raise Fail(f"dc team add {org} {login} CODE (the code `dc team join` printed for them)")
+    login = core.check_org(login.strip())
     req = os.path.join(inst.state, "requests", login + ".pub")
     try:
         pub = core.read(req).decode().strip()
@@ -241,8 +325,8 @@ def add(org: str, login: str | None, code: str | None) -> None:
     say(f"invited {login}. Tell them yourself: `dc team join {org} {key_code(team_pub)}`")
 
 
-def store_token(org: str) -> None:
-    inst = core.Instance(core.check_org(org))
+def store_token(org: str | None) -> None:
+    inst = core.Instance(core.check_org(org or default_org(False)))
     if sys.stdin.isatty():
         import getpass
         t = getpass.getpass(f"GitHub token for {inst.team} (hidden): ")

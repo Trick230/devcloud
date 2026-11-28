@@ -6,6 +6,7 @@
 # which then does the rest (stop/end too).
 D="$(cd "$(dirname "$0")" && pwd)"
 HOOK="$HOME/.claude/tools/dc-hook.sh"
+[ -f "$HOOK" ] || HOOK="$D/hooks/dc-hook.sh"   # nothing synced yet: devcloud's own
 case "$1" in
   start)
     # the environment's cached image keeps the devcloud of its setup run: update it, but only
@@ -23,9 +24,10 @@ case "$1" in
       fi
     fi
     "$D/dc" claude pull --quiet </dev/null >&2
+    [ -f "$HOME/.claude/tools/dc-hook.sh" ] && HOOK="$HOME/.claude/tools/dc-hook.sh"   # the pull may bring it
     [ -f "$HOOK" ] && exec sh "$HOOK" start
     cat >/dev/null ;;
-  stop|end)
+  stop|end|prompt)
     [ -f "$HOOK" ] && exec sh "$HOOK" "$1"
     cat >/dev/null ;;
 esac

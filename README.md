@@ -55,8 +55,9 @@ git clone https://github.com/<owner>/devcloud && cd devcloud
 ./dc setup          # Windows: .\dc setup
 ```
 
-`dc setup` fetches the tools, signs in to GitHub, clones the state repo and sets up the age
-key. The first machine creates the key; every other machine gets it once (`dc key` on a machine
+`dc setup` fetches the tools, signs in to GitHub, clones the state repo, sets up the age
+key and installs the Claude Code hooks (sync at start and end, team news on each prompt; other
+settings and hooks are kept, a replaced file keeps a `.bak`). The first machine creates the key; every other machine gets it once (`dc key` on a machine
 that has it, into `DC_AGE_KEY` or `.dc/age-key.txt`). Windows or Linux, x64 or ARM64.
 
 ```console
@@ -75,6 +76,7 @@ dc secrets push | pull           # the project's .env <-> encrypted state repo
 dc drive push media/             # project files -> Drive, recorded in the manifest
 dc drive pull                    # everything in the manifest, verified by sha256
 dc claude pull | push            # agent configuration and memory (the hooks run these)
+dc hooks                         # installs or updates the Claude Code hooks
 dc init                          # add the job workflow to a project (commit and push it)
 dc run -- ./lls test all         # one job on GitHub Actions
 dc run --in refs:in --out out:results -- ./lls batch in out   # files in and out via Drive

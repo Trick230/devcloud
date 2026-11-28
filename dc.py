@@ -15,6 +15,7 @@
   dc key rotate             a new age key, every secret in the state repo re-encrypted to it
   dc key [rotate] --team ORG    the same for a team's key
 
+  dc hooks                  installs or updates the Claude Code hooks (dc setup does it too)
   dc team init ORG          a team's state repo (<org>/devcloud-state) and key, once
   dc team join ORG [TEAMCODE]  joins: a request and your code, then (with the team code) the invite
   dc team add ORG LOGIN CODE  invites a requester (their code proves it) and prints the team code
@@ -89,7 +90,8 @@ def web_hooks() -> None:
         s = {}
     boot = os.path.join(core.ROOT, "web-boot.sh")
     hooks = s.setdefault("hooks", {})
-    for event, arg in (("SessionStart", "start"), ("Stop", "stop"), ("SessionEnd", "end")):
+    for event, arg in (("SessionStart", "start"), ("UserPromptSubmit", "prompt"), ("Stop", "stop"),
+                       ("SessionEnd", "end")):
         keep = [g for g in hooks.get(event, []) if "web-boot.sh" not in json.dumps(g)]
         hooks[event] = keep + [{"hooks": [{"type": "command", "command": f'sh "{boot}" {arg}'}]}]
     core.write(p, (json.dumps(s, indent=2) + "\n").encode())
@@ -130,6 +132,13 @@ def setup(ci: bool, web: bool = False, preps: list[str] | None = None) -> int:
         core.register(p)
     for f in core.private_files():   # files from before dc restricted them (Windows ACLs)
         core.restrict(f)
+    from devcloud import hooks
+    if os.path.isdir(os.path.join(core.home(), ".claude")):   # Claude Code is used here
+        try:
+            for d in hooks.install(update=False):
+                say(f"Claude Code hooks: {d}")
+        except core.Fail as e:
+            say(f"warning: {e}")
     return check()
 
 
@@ -188,6 +197,11 @@ def main(argv: list[str]) -> int:
             return setup("--ci" in rest, "--web" in rest, preps)
         if cmd == "check":
             return check()
+        if cmd == "hooks":
+            from devcloud import hooks
+            done = hooks.install()
+            say("Claude Code hooks: " + ("; ".join(done) if done else "all in place"))
+            return 0
         if cmd == "web-env":
             sys.stdout.write(web.env_text())
             return 0
@@ -229,10 +243,19 @@ def main(argv: list[str]) -> int:
         ap = argparse.ArgumentParser(prog=f"dc {cmd}")
         if cmd == "team":
             ap.add_argument("action", choices=["init", "join", "add", "token", "bind", "unbind", "who", "leave"])
-            ap.add_argument("org")
+            ap.add_argument("org", nargs="?")
             ap.add_argument("keyfile", nargs="?")
             ap.add_argument("code", nargs="?")
             a = ap.parse_args(rest)
+
+            def is_code(x: str | None) -> bool:
+                return bool(x) and bool(team.CODE_RE.fullmatch(team._norm(x)))
+            if a.action == "join" and is_code(a.org) and not a.keyfile:
+                a.org, a.keyfile = None, a.org                 # dc team join TEAMCODE
+            if a.action == "add" and not a.code and is_code(a.keyfile or a.org):
+                a.org, a.keyfile, a.code = None, (a.org if a.keyfile else None), (a.keyfile or a.org)
+            if not a.org and a.action not in ("join", "add", "token"):
+                a.org = team.default_org(a.action not in ("init",))
             if a.action == "init":
                 team.init(a.org)
             elif a.action == "join":

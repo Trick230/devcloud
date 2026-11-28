@@ -41,6 +41,7 @@ The Drive scope is `drive.file`: `dc` only sees the files it uploaded itself.
 
 ```sh
 dc claude pull | push           # ~/.claude, memory and agent files (the hooks run these)
+dc hooks                        # installs the Claude Code hooks (dc setup does it too)
 dc trust                        # sign the state repo's files as they are, after reading them
 dc account save NAME            # keep the signed-in account (this machine only)
 dc account use NAME             # switch without the browser (new sessions, claude --resume)
@@ -92,6 +93,15 @@ dc team join ORG               # each new member: leaves a request and prints th
 dc team add ORG LOGIN CODE     # any member, with that code: prints the team's code
 dc team join ORG TEAMCODE      # the new member again, with the team's code: done
 ```
+
+The short way: the newcomer runs `dc team join` in a terminal and keeps it open. It finds the
+organisation from the current repo (or the account's only organisation), prints their code and
+waits for the invite. A member runs `dc team add`, which picks the only pending request and asks
+for the code, or just tells their agent: a member's session start names the pending requests.
+Once the invite is there, the newcomer's `dc team join` asks for the team's code and finishes.
+A session in an organisation's repo that has a team this machine has not joined suggests
+`dc team join` (looked up at most once a day). `ORG` can be left out of every `dc team` command
+when the current repo or the only team joined names it.
 
 The two codes travel directly between the two people (a call or a chat, not through GitHub).
 Each one is 80 bits of a public key's sha256: the newcomer's code proves the request is theirs,

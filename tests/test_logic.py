@@ -486,6 +486,53 @@ class Token(unittest.TestCase):
         self.assertIn("expired", core.token_warning(now - 3600, now))
 
 
+class Hooks(unittest.TestCase):
+    def test_install(self):   # once: the hook and the missing entries; again: nothing; others kept
+        import tempfile
+        from devcloud import hooks
+        with tempfile.TemporaryDirectory() as home, unittest.mock.patch.dict(os.environ, {"DC_HOME": home}):
+            settings = os.path.join(home, ".claude", "settings.json")
+            core.write(settings, json.dumps({"model": "x", "hooks": {"Stop": [{"hooks": [
+                {"type": "command", "command": "bash ~/.claude/tools/dc-hook.sh stop"}]}],
+                "SessionStart": [{"hooks": [{"type": "command", "command": "other"}]}]}}).encode())
+            done = hooks.install()
+            self.assertEqual(len(done), 2)
+            s = json.loads(core.read(settings))
+            self.assertEqual(s["model"], "x")
+            self.assertEqual(len(s["hooks"]["Stop"]), 1)            # its own dc-hook.sh entry kept
+            self.assertEqual(len(s["hooks"]["SessionStart"]), 2)    # the other hook kept
+            self.assertIn("dc-hook.sh prompt", json.dumps(s["hooks"]["UserPromptSubmit"]))
+            self.assertEqual(s["env"]["DEVCLOUD"], core.ROOT.replace("\\", "/"))
+            self.assertEqual(core.read(os.path.join(home, ".claude", "tools", "dc-hook.sh")), core.read(hooks.SRC))
+            self.assertEqual(hooks.install(), [])
+            hook = os.path.join(home, ".claude", "tools", "dc-hook.sh")
+            core.write(hook, b"# edited here")
+            self.assertEqual(hooks.install(update=False), [])     # dc setup keeps an existing hook
+            self.assertEqual(core.read(hook), b"# edited here")
+            core.write(settings, b"{broken")
+            with self.assertRaises(core.Fail):
+                hooks.install()
+
+
+class TeamArgs(unittest.TestCase):
+    def test_org_left_out(self):   # a code or a login where ORG would be is not taken for the org
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("dcmain", os.path.join(core.ROOT, "dc.py"))
+        dc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dc)
+        from devcloud import team
+        code = "abcd-efgh-ijkl-mnop"
+        calls = []
+        with unittest.mock.patch.object(team, "join", lambda *a: calls.append(("join", *a))), \
+                unittest.mock.patch.object(team, "add", lambda *a: calls.append(("add", *a))):
+            dc.main(["team", "join", "ABCD EFGH IJKL MNOP"])
+            dc.main(["team", "add", "ana", code])
+            dc.main(["team", "add", code])
+            dc.main(["team", "add", "fg", "ana", code])
+        self.assertEqual(calls, [("join", None, "ABCD EFGH IJKL MNOP"), ("add", None, "ana", code),
+                                 ("add", None, None, code), ("add", "fg", "ana", code)])
+
+
 class Session(unittest.TestCase):
     def test_team_others(self):   # test 7: another member is a line, not the warning
         now = 10_000.0
@@ -740,7 +787,8 @@ class Instances(unittest.TestCase):
                     unittest.mock.patch.object(core.PERSONAL, "key", os.path.join(self.tmp, who, "personal.txt")),
                     unittest.mock.patch.object(core, "whoami", return_value=who)]
         common = [unittest.mock.patch.object(core, "GH", gh), unittest.mock.patch.object(core, "EPHEMERAL", False),
-                  unittest.mock.patch.object(core, "gh_token", return_value="t")]
+                  unittest.mock.patch.object(core, "gh_token", return_value="t"),
+                  unittest.mock.patch.object(sys, "stdin", __import__("io").StringIO(""))]   # no prompts, no wait
         for c in common:
             c.start()
             self.addCleanup(c.stop)
