@@ -51,7 +51,8 @@ dc report                       # the project's last web-session boot report
 ### CPU jobs on GitHub Actions
 
 ```sh
-dc init                         # adds .github/workflows/dc.yml to the project (commit and push it)
+dc init                         # writes and commits .github/workflows/dc.yml, asks to push,
+                                # then sets the Actions secret (dc secrets gh)
 dc run -- ./lls test all
 dc run --in refs:in --out out:results -- ./lls batch in out
 dc run --each "./lls test pal" "./lls test tempo"
@@ -163,7 +164,10 @@ dc key rotate --team ORG       # a new team key, after a member leaves (members 
 ## Claude Code web environments
 
 Create one environment per Claude account. `dc web-env` prints everything to paste into
-claude.ai, with the real values: variables, setup script and network allowlist.
+claude.ai, with the real values: variables, setup script and network allowlist. A token it
+does not have yet is asked for: it opens GitHub's token page already filled in (name,
+owner, permissions, 90 days), you pick the repositories and paste the token, and it is checked
+against the repo it must reach before it is kept.
 
 | Setting | Value |
 |---|---|

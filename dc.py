@@ -51,7 +51,7 @@
   dc session start|claim|beat|end|prompt SID  hooks: web branches into the PC's branch, a warning when another
                             session is active on the project (dc-hook.sh)
 
-  dc init                   writes the project's .github/workflows/dc.yml
+  dc init                   the project's .github/workflows/dc.yml: written, committed, pushed (asks), secret set
   dc run [--os RUNNER] [--in REMOTE[:LOCAL]] [--out LOCAL[:REMOTE]] [--artifact PATH]
          [--no-wait] -- COMMAND...      one job on GitHub Actions (the pushed commit)
   dc run --each [...] "CMD1" "CMD2"...  one job per command, in parallel

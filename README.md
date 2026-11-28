@@ -77,7 +77,7 @@ dc drive push media/             # project files -> Drive, recorded in the manif
 dc drive pull                    # everything in the manifest, verified by sha256
 dc claude pull | push            # agent configuration and memory (the hooks run these)
 dc hooks                         # installs or updates the Claude Code hooks
-dc init                          # add the job workflow to a project (commit and push it)
+dc init                          # a project ready for jobs: workflow committed, pushed (asks), secret set
 dc run -- ./lls test all         # one job on GitHub Actions
 dc run --in refs:in --out out:results -- ./lls batch in out   # files in and out via Drive
 dc gpu gpu/separate.json --in src.flac --out stems/           # one job on a cloud GPU

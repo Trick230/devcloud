@@ -33,11 +33,42 @@ def init(p: core.Project) -> None:
     if not ref or not g("branch", "-r", "--contains", ref):
         raise Fail("devcloud's own commit is not pushed: the workflow is pinned to it, push devcloud first")
     data = core.read(TEMPLATE).replace(b"OWNER", core.owner().encode()).replace(b"REF", ref.encode())
-    if core.file_sha(dst) == core.sha(data):
-        say(f"{dst}: up to date")
-        return
-    core.write(dst, data)
-    say(f"wrote {dst}: commit and push it, then `dc secrets gh` gives it the secrets")
+    git = lambda *a: core.run(["git", "-C", p.root, *a], check=False)
+    branch = core.out(git("symbolic-ref", "-q", "--short", "HEAD"))
+    if not branch:
+        raise Fail("HEAD is detached: check out the branch the workflow goes on first")
+    new = core.file_sha(dst) is None
+    if core.file_sha(dst) != core.sha(data):
+        core.write(dst, data)
+        say(f"wrote {dst}")
+    rel = f".github/workflows/{WORKFLOW}"   # git takes / on every platform
+    if git("ls-files", "--error-unmatch", rel).returncode or git("diff", "--quiet", "HEAD", "--", rel).returncode:
+        core.run(["git", "-C", p.root, "add", "--", rel])
+        msg = "Add the devcloud workflow" if new else "Update the devcloud workflow"
+        core.run(["git", "-C", p.root, "commit", "-q", "-m", msg, "--", rel])
+        say(f"committed {rel}")
+    r = git("rev-parse", "-q", "--abbrev-ref", "@{u}")
+    up = core.out(r) if r.returncode == 0 else ""
+    ahead = core.out(git("rev-list", "--count", "@{u}..HEAD")) if up else ""
+    if not up or ahead != "0":   # the runner uses the pushed commit
+        what = f"{ahead} commit(s) of {branch} to {up}" if up else f"{branch} to origin (new branch there)"
+        if not _yes(f"push {what}?"):
+            say("then `git push` and `dc secrets gh` (the Actions secret with the project's .env)")
+            return
+        core.run(["git", "-C", p.root, "push", "-q"] + ([] if up else ["-u", "origin", branch]))
+    secrets.to_github(p)
+    say("ready: `dc run -- CMD`")
+
+
+def _yes(question: str) -> bool:
+    if not sys.stdin.isatty():
+        return False
+    try:
+        sys.stderr.write(f"{question} [y/N] ")   # not stdout, which may be redirected
+        sys.stderr.flush()
+        return input().strip().lower() in ("y", "yes", "s", "sim")
+    except EOFError:
+        return False
 
 
 def _branch(p: core.Project) -> str:
