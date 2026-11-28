@@ -5,8 +5,8 @@
   os/<os>/        settings that hold this OS's paths: ~/.claude/settings.json
   memory/<proj>/  ~/.claude/projects/<slug of the project path>/memory/ (the slug differs per
                   machine, the project name does not)
-  projects/<proj>/ the project's agent files that git does not track (CLAUDE.md,
-                  CLAUDE.local.md, .claude/, .agents/)
+  projects/<proj>/ the project's agent files and private docs that git does not track
+                  (CLAUDE.md, CLAUDE.local.md, .claude/, .agents/, internal/)
 
 Never credentials (.credentials.json), sessions, history or caches. Each file is
 merged three-way against what this machine last synced (.dc/sync.json): a side that did not
@@ -17,10 +17,12 @@ takes the stored copy). Merge what you need from the .dc-remote copy into the fi
 Files that run code (settings.json, tools, hooks) are applied only when a machine holding the
 age key stored them (state signed.json): a GitHub token alone cannot plant a hook.
 
-A project bound to a team (core.instance_for) syncs into the team's state instead, and only its
-memory: never ~/.claude, settings, CLAUDE.local.md or the project's .claude/ and .agents/
-(skills, commands and agents run commands or grant tools: a teammate could plant one), in
-either direction.
+A project bound to a team (core.instance_for) syncs into the team's state instead: its memory
+and its untracked CLAUDE.md, .claude/, .agents/ and internal/, never ~/.claude,
+CLAUDE.local.md, settings.local.json or MEMORY.md. Every member holds the team key, so a
+member can store code (hooks, agents, tools, settings) that runs on the others' machines: a
+team trusts its members like their commits. Team code needs the team key's signature, not a
+PC's, and every pull lists the code it applied.
 """
 from __future__ import annotations
 
@@ -38,7 +40,8 @@ GLOBAL = {   # state prefix: (home subdir, files, dirs (recursive), file pattern
 }
 PER_OS = {"claude": (".claude", ["settings.json"])}
 PROJECT_FILES = ["CLAUDE.md", "CLAUDE.local.md"]
-PROJECT_DIRS = [".claude", ".agents"]
+PROJECT_DIRS = [".claude", ".agents", "internal"]
+TEAM_PROJECT_FILES = ["CLAUDE.md"]
 SKIP = re.compile(r"(^|/)(__pycache__|node_modules)(/|$)|\.pyc$|(^|/)settings\.local\.json$"
                   r"|\.dc-remote$|(^|/)\.credentials\.json$")
 
@@ -65,11 +68,13 @@ def _tracked(root: str) -> frozenset[str]:
 
 
 def team_ok(rel: str) -> bool:
-    """A file a team instance may hold: a project's memory, nothing that runs code, and not its
-    MEMORY.md: Claude Code puts that index into every prompt as the user's own memory, so a
-    member's lines there would reach the others unmarked. Each member keeps their own; the
-    others' memory files reach the agent marked as their notes (session.team_brief, news)."""
+    """A file a team instance may hold: a project's memory (no code, not its MEMORY.md: Claude
+    Code puts that index into every prompt as the user's own memory, so a member's lines there
+    would reach the others unmarked; the others' memory files reach the agent marked as their
+    notes, session.team_brief, news) and the project's shared agent files and private docs."""
     parts = rel.split("/")
+    if parts[:2] == ["claude", "projects"] and len(parts) > 3:
+        return (len(parts) == 4 and parts[3] in TEAM_PROJECT_FILES) or (len(parts) > 4 and parts[3] in PROJECT_DIRS)
     return (parts[:2] == ["claude", "memory"] and len(parts) > 3 and not runs_code(rel)
             and parts[3:] != ["MEMORY.md"])
 
@@ -91,7 +96,7 @@ def pairs(projects: list[core.Project], team: bool = False) -> dict[str, str]:
         for r in _walk(mem, "."):
             m[f"claude/memory/{p.name}/{r.removeprefix('./')}"] = os.path.join(mem, *r.split("/"))
         tracked = _tracked(p.root)
-        rels = ([] if team else PROJECT_FILES) + [r for d in PROJECT_DIRS for r in _walk(p.root, d)]
+        rels = (TEAM_PROJECT_FILES if team else PROJECT_FILES) + [r for d in PROJECT_DIRS for r in _walk(p.root, d)]
         for r in rels:
             if r not in tracked:
                 m[f"claude/projects/{p.name}/{r}"] = os.path.join(p.root, *r.split("/"))
@@ -339,7 +344,7 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
         if what in ("take_state", "conflict") and not (key and core.signed(rel, key)):
             unsigned.append(rel.removeprefix("claude/"))
             continue
-        if what in ("take_state", "conflict") and runs_code(rel) and not core.pc_signed(rel):
+        if what in ("take_state", "conflict") and runs_code(rel) and not team and not core.pc_signed(rel):
             not_pc.append(rel.removeprefix("claude/"))   # code the age key alone vouches for
             continue
         if what == "conflict" and resolved(rel, local, sh, sync):
