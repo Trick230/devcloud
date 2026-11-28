@@ -646,6 +646,36 @@ class Instances(unittest.TestCase):
         os.makedirs(os.path.join(core.TEAMS, org, "state", ".git"))
         return core.Instance(org)
 
+    def test_web(self):
+        # a web sandbox: the team from its environment's key, no join or bind; without it, a Fail
+        self.declare('{"state": "foreshock-grid/devcloud-state"}')
+        inst = core.Instance("foreshock-grid")
+        env = {"CLAUDE_CODE_REMOTE": "true"}
+        with unittest.mock.patch.dict(os.environ, env):
+            os.environ.pop(inst.key_env, None)
+            with self.assertRaises(core.Fail) as e:
+                core.instance_for(self.p)
+            self.assertIn(inst.key_env, str(e.exception))
+            with unittest.mock.patch.dict(os.environ, {inst.key_env: "AGE-SECRET-KEY-1ABC"}):
+                self.assertEqual(core.instance_for(self.p).team, "foreshock-grid")
+                # the boot report never holds the team's key
+                self.assertNotIn("1ABC", core.redact("k=AGE-SECRET-KEY-1ABC", core.secret_values()))
+
+    def test_two_recipients(self):   # test 9: a second key in the team's recipients.txt
+        inst = self.join("foreshock-grid")
+        core.write(os.path.join(inst.state, "recipients.txt"), b"age1one\nage1two\n")
+        core.write(inst.key, b"AGE-SECRET-KEY-1XYZ\n")
+        saved = core.INSTANCE
+        try:
+            core.use(inst)
+            with unittest.mock.patch.object(core, "run", return_value=subprocess.CompletedProcess([], 0, b"age1one", b"")), \
+                    unittest.mock.patch.dict(os.environ, {inst.key_env: ""}):
+                with self.assertRaises(core.Fail) as e:
+                    core.ensure_key()
+            self.assertIn("exactly one key", str(e.exception))
+        finally:
+            core.use(saved)
+
     def test_personal(self):
         # no .devcloud.json, no project: the personal instance, its paths as before
         self.assertIs(core.instance_for(self.p), core.PERSONAL)

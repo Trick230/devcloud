@@ -47,6 +47,18 @@ def env_text() -> str:
                 "devcloud; Contents read, Actions and Secrets read/write)")
     stok = token(core.STATE_TOKEN, f"(put it in {core.STATE_TOKEN}: fine-grained, only "
                  f"{core.state_repo()}; Contents read/write)")
+    teams, repos = [], []
+    for inst in core.joined():   # its key and a token for its state repo only
+        try:
+            tkey = next((s.strip() for s in core.read(inst.key).decode().splitlines()
+                         if s.startswith("AGE-SECRET-KEY-")), "")
+        except OSError:
+            continue
+        teams += [f"{inst.key_env}={tkey}",
+                  f"{inst.token_env}=" + token(os.path.join(inst.dir, "state-token"),
+                                               f"(put it in {os.path.join(inst.dir, 'state-token')}: "
+                                               f"fine-grained, owner {inst.team}, only {inst.repo}; Contents read/write)")]
+        repos.append(inst.repo)
     lines = [
         "claude.ai > Claude Code > environments > new (name: devcloud). Connect GitHub to this account first.",
         "",
@@ -54,6 +66,7 @@ def env_text() -> str:
         f"DC_AGE_KEY={key}",
         f"DC_GH_TOKEN={tok}",
         f"DC_GH_STATE_TOKEN={stok}",
+        *teams,
         "",
         "Setup script:",
         "#!/bin/sh",
@@ -66,6 +79,7 @@ def env_text() -> str:
         "Network access: custom, allowed domains:",
         *ALLOW,
         "",
-        f"Start every session with the project AND {o}/devcloud-state selected.",
+        f"Start every session with the project AND {o}/devcloud-state selected"
+        + (f" (a team project: also {', '.join(repos)})." if repos else "."),
     ]
     return "\n".join(lines) + "\n"

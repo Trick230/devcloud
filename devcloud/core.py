@@ -505,7 +505,10 @@ def declared_team(root: str) -> str | None:
 def instance_for(p: "Project | None") -> Instance:
     """The project's state instance. No .devcloud.json: personal, unless a team bound the repo
     here (then the file was removed: stop rather than sync its memory into the personal state).
-    With one: that team, which this machine must have joined and bound the repo to."""
+    With one: that team, which this machine must have joined and bound the repo to. A web
+    sandbox (nothing lasting to join or bind) uses the team when its environment holds the
+    team's key (DC_TEAM_KEY_<ORG>): the user put it there, and ensure_key still checks it is
+    the state repo's single recipient."""
     if p is None:
         return PERSONAL
     org = declared_team(p.root)
@@ -517,6 +520,11 @@ def instance_for(p: "Project | None") -> Instance:
                        f"restore it, or `dc team unbind {teams[0]}` to make it personal again")
         return PERSONAL
     inst = Instance(org)
+    if os.environ.get("CLAUDE_CODE_REMOTE") and not CI:
+        if not os.environ.get(inst.key_env, "").strip():
+            raise Fail(f"{p.name}'s {PROJECT_FILE} names the team {org}: set {inst.key_env} (and "
+                       f"{inst.token_env}) in this web environment (`dc web-env` on a member's PC)")
+        return inst
     if not os.path.isdir(os.path.join(inst.state, ".git")):
         raise Fail(f"{p.name}'s {PROJECT_FILE} names the team {org}, which this machine has not "
                    f"joined (`dc team join {org}`, if you are a member)")
