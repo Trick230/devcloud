@@ -117,7 +117,8 @@ def init(org: str) -> None:
         raise Fail(f"could not create {inst.repo} ({core.out(r) or (r.stderr or b'').decode().strip()[-200:]}): "
                    "a fine-grained token cannot create repos. Create it on GitHub (private, empty: "
                    f"https://github.com/new?owner={org}&name={inst.repo.split('/')[1]}&visibility=private) "
-                   f"with a token that can, then `dc team init {org}` again")
+                   f"with a token that can, then `dc team init {org}` again. If it exists "
+                   f"already, {token_help(inst)}, then `dc team init {org}` again")
     try:
         core.git("clone", "-q", url, inst.state)
         core.run([core.tool("age-keygen"), "-o", inst.key])
