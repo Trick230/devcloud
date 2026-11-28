@@ -954,7 +954,7 @@ def unsigned_files(key: bytes) -> list[str]:
     files = out(git("ls-files", cwd=STATE)).splitlines()
     return [f for f in files if f and not f.startswith((f"{SIGS}/", "sessions/", "reports/",
                                                           f"{VOUCHED}/"))
-            and f not in ("README.md", ".gitignore") and not signed(f, key)]
+            and f not in ("README.md", ".gitignore", SIGNER_MARK) and not signed(f, key)]
 
 
 def trust() -> list[str]:
@@ -964,9 +964,178 @@ def trust() -> list[str]:
     key = mac_key()
     rels = unsigned_files(key)
     sigs = [s for s in (sign(r, key) for r in rels) if s]
+    if has_signer():   # and the code files a machine without the PC key stored
+        from .claude import runs_code
+        code = [f for f in out(git("ls-files", "claude", cwd=STATE)).splitlines()
+                if f and runs_code(f) and not pc_signed(f)]
+        sigs += [s for s in (pc_sign_file(r) for r in code) if s]
+        rels += [r for r in code if r not in rels]
     if sigs:
         commit_state(f"trust {len(sigs)} file(s)", sigs)
     return rels
+
+
+# The PCs' signing key (ssh ed25519, .dc/pc-signer): only PCs hold it, never a web session or a
+# runner, which hold the age key. State files that run code (hooks, tools, settings) and the
+# PCs' vouches for devcloud count only with its signature, so the age key alone (a web session
+# talked into misusing it) cannot run code on a PC or move web sessions to a commit of its own.
+# Web sessions check them with the public key their environment pins (DC_PC_SIGNER).
+SIGNER = os.path.join(DC, "pc-signer")
+SIGNER_ENV = "DC_PC_SIGNER"
+SIGN_NS = "devcloud"
+
+
+def ssh_keygen() -> str | None:
+    found = shutil.which("ssh-keygen")
+    if found:
+        return found
+    for c in (os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "OpenSSH", "ssh-keygen.exe"),
+              os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Git", "usr", "bin", "ssh-keygen.exe")):
+        if os.path.isfile(c):
+            return c
+    return None
+
+
+def has_signer() -> bool:
+    return not EPHEMERAL and os.path.isfile(SIGNER)
+
+
+def _pub_line(text: str) -> str | None:
+    p = text.split()
+    return f"{p[0]} {p[1]}" if len(p) >= 2 and p[0] == "ssh-ed25519" else None
+
+
+def signer_pub() -> str | None:
+    """The PCs' public signing key: this PC's own, else the one the environment pins."""
+    if not EPHEMERAL:
+        try:
+            return _pub_line(read(SIGNER + ".pub").decode())
+        except OSError:
+            pass
+        k = ssh_keygen() if os.path.isfile(SIGNER) else None
+        if k:   # the key without its .pub (copied by hand): the public half from it
+            r = run([k, "-y", "-f", SIGNER], check=False)
+            pub = _pub_line(r.stdout.decode(errors="replace")) if r.returncode == 0 else None
+            if pub:
+                write(SIGNER + ".pub", (pub + "\n").encode())
+                return pub
+    return _pub_line(os.environ.get(SIGNER_ENV, ""))
+
+
+def pc_key_expected() -> bool:
+    """A PC signing key exists somewhere, so code and pc vouches need its signature here: a web
+    session always (it pins the key with DC_PC_SIGNER; without it, nothing), a PC once it has
+    seen the state repo's mark (remembered locally: whoever writes the state repo can delete it)."""
+    if os.environ.get(SIGNER_ENV, "").strip():
+        return True   # set: a value that does not parse checks nothing
+    if EPHEMERAL:
+        return not CI
+    seen = os.path.join(DC, "pc-signer-seen")
+    if os.path.isfile(seen):
+        return True
+    if os.path.isfile(SIGNER) or os.path.isfile(os.path.join(STATE, SIGNER_MARK)):
+        try:
+            write(seen, b"")
+        except OSError:
+            pass
+        return True
+    return False
+
+
+def ensure_signer() -> None:
+    """A PC's signing key, made once (another PC of yours gets the same one with `dc key join`)."""
+    if EPHEMERAL or os.path.isfile(SIGNER) or INSTANCE.team:
+        return
+    if pc_key_expected():
+        # another PC made it (the mark is no proof of anything, it only stops a second key)
+        say("warning: no PC signing key here: `dc key join` gets it from your other PC "
+            "(until then, code from the state repo is not applied here)")
+        return
+    k = ssh_keygen()
+    if not k:
+        say("warning: no ssh-keygen here, so no PC signing key: code files and vouches stay "
+            "checked by the age key alone")
+        return
+    os.makedirs(DC, exist_ok=True)
+    restrict(DC)   # the key inherits this user's ACL
+    run([k, "-q", "-t", "ed25519", "-N", "", "-C", "devcloud-pc", "-f", SIGNER])
+    restrict(SIGNER)
+    write(os.path.join(STATE, SIGNER_MARK), read(SIGNER + ".pub"))
+    commit_state("PC signing key", [SIGNER_MARK])
+    say(f"new PC signing key in {SIGNER}; web environments pin it ({SIGNER_ENV}, `dc web-env`)")
+
+
+SIGNER_MARK = "pc-signer.pub"   # in the state repo: a PC has made the key (never trusted)
+
+
+def pc_sign(msg: bytes) -> str:
+    k = ssh_keygen()
+    if not k or not has_signer():
+        raise Fail("no PC signing key here")
+    return run([k, "-Y", "sign", "-q", "-f", SIGNER, "-n", SIGN_NS], input=msg).stdout.decode()
+
+
+def pc_ok(msg: bytes, sig, pub: str) -> bool:
+    """sig is the PCs' key's signature of msg."""
+    k = ssh_keygen()
+    if not k or not isinstance(sig, str) or "BEGIN SSH SIGNATURE" not in sig:
+        return False
+    # the ones checked before (each check is an ssh-keygen run, ~30 ms; push runs after every reply)
+    h = hashlib.sha256(b"\0".join([pub.encode(), msg, sig.encode()])).hexdigest()
+    cache = os.path.join(DC, "pc-verified")
+    if not EPHEMERAL and _VERIFIED.get(cache) is None:
+        try:
+            _VERIFIED[cache] = set(read(cache).decode().split())
+        except OSError:
+            _VERIFIED[cache] = set()
+    if h in _VERIFIED.get(cache, ()):
+        return True
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        allowed, sf = os.path.join(d, "allowed"), os.path.join(d, "sig")
+        write(allowed, f'devcloud namespaces="{SIGN_NS}" {pub}\n'.encode())
+        write(sf, sig.encode())
+        ok = run([k, "-Y", "verify", "-f", allowed, "-I", "devcloud", "-n", SIGN_NS, "-s", sf],
+                 input=msg, check=False).returncode == 0
+    if ok and not EPHEMERAL:
+        seen = _VERIFIED[cache]
+        seen.add(h)
+        write(cache, ("\n".join(sorted(seen)[-2000:]) + "\n").encode())
+    return ok
+
+
+_VERIFIED: dict[str, set[str]] = {}
+
+
+def _pcsig_file(rel: str) -> str:
+    return os.path.join(STATE, SIGS, *rel.split("/")) + ".pcsig"
+
+
+def _state_msg(rel: str, digest: str) -> bytes:
+    return f"state\0{rel}\0{digest}".encode()
+
+
+def pc_signed(rel: str) -> bool:
+    """The state file rel, as it is now, was stored by a PC; True only where no PC key exists
+    yet (the age key's signature alone, as before) and on runners."""
+    pub = signer_pub()
+    if pub is None:   # a PC without the key, a web session without DC_PC_SIGNER: nothing
+        return not pc_key_expected()
+    digest = file_sha(os.path.join(STATE, *rel.split("/")))
+    try:
+        sig = read(_pcsig_file(rel)).decode()
+    except (OSError, UnicodeDecodeError):
+        return False
+    return bool(digest) and pc_ok(_state_msg(rel, digest or ""), sig, pub)
+
+
+def pc_sign_file(rel: str) -> str | None:
+    """A PC signs the state file rel as it is now; the signature's state path when it changed."""
+    digest = file_sha(os.path.join(STATE, *rel.split("/")))
+    if not digest or not has_signer() or pc_signed(rel):
+        return None
+    write(_pcsig_file(rel), pc_sign(_state_msg(rel, digest)).encode())
+    return f"{SIGS}/{rel}.pcsig"
 
 
 VOUCHED = "vouched"   # vouched/<kind>/<repo>.json {sha: mac}: commits a machine holding the age key vouched for
@@ -992,14 +1161,38 @@ def _vouched(kind: str, repo: str) -> dict:
     return d if isinstance(d, dict) else {}
 
 
+def _commit_msg(kind: str, repo: str, sha: str) -> bytes:
+    return f"commit\0{kind}\0{repo}\0{sha}".encode()
+
+
 def _mac_ok(mac, kind: str, repo: str, sha: str, key: bytes) -> bool:
     return (isinstance(mac, str) and re.fullmatch(r"[0-9a-f]{64}", mac) is not None
             and hmac.compare_digest(mac, _commit_mac(kind, repo, sha, key)))
 
 
+def _ssh_rel(repo: str) -> str:
+    """A PC's own vouches, signed by its PC key (vouched/pc keeps the age key's MACs for web
+    images that predate the key; a session that knows the key ignores those)."""
+    _vouched_rel("pc", repo)
+    return f"{VOUCHED}/pc-ssh/{repo}.json"
+
+
+def _read_json(rel: str) -> dict:
+    try:
+        d = json.loads(read(os.path.join(STATE, *rel.split("/"))))
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
 def vouched(repo: str, sha: str, key: bytes | None = None, kind: str = "web") -> bool:
-    """A machine holding the age key vouched for commit sha of repo: someone with only the
-    GitHub token can push commits, but not make them pass this (each entry carries its own MAC)."""
+    """A machine holding the age key (kind pc: the PC signing key, once one exists) vouched for
+    commit sha of repo: someone with only the GitHub token can push commits, but not make them
+    pass this (each entry carries its own MAC or signature)."""
+    if kind == "pc" and pc_key_expected():
+        pub = signer_pub()
+        return bool(pub) and pc_ok(_commit_msg(kind, repo, sha), _read_json(_ssh_rel(repo)).get(sha),
+                                   pub or "")
     return _mac_ok(_vouched(kind, repo).get(sha), kind, repo, sha, key or mac_key())
 
 
@@ -1008,23 +1201,37 @@ def vouch(repo: str, shas: list[str], key: bytes | None = None, kind: str = "web
     branches); a state commit (and pull) only when one is new. Returns the new ones."""
     key = key or mac_key()
     shas = [s for s in dict.fromkeys(shas) if re.fullmatch(r"[0-9a-f]{40}", s)]
-    d = _vouched(kind, repo)
-    if all(_mac_ok(d.get(s), kind, repo, s, key) for s in shas):
+    ssh = kind == "pc" and has_signer()
+    if kind == "pc" and not ssh and pc_key_expected():
+        return []   # a PC without the key while one exists: its vouch would not count
+
+    def missing() -> tuple[dict, dict, list[str], list[str]]:
+        d, sd = _vouched(kind, repo), (_read_json(_ssh_rel(repo)) if ssh else {})
+        pub = signer_pub() or ""
+        return (d, sd, [s for s in shas if not _mac_ok(d.get(s), kind, repo, s, key)],
+                [s for s in shas if ssh and not pc_ok(_commit_msg(kind, repo, s), sd.get(s), pub)])
+
+    if not any(missing()[2:]):
         return []   # the common case: nothing new, no pull
     ensure_state()
-    d = _vouched(kind, repo)
-    new = [s for s in shas if not _mac_ok(d.get(s), kind, repo, s, key)]
+    d, sd, new, new_ssh = missing()
+    # every signature first: a failing ssh-keygen must leave no half-written state file
+    for s in new_ssh:
+        sd[s] = pc_sign(_commit_msg(kind, repo, s))
     for s in new:
         d[s] = _commit_mac(kind, repo, s, key)
-    d = dict(list(d.items())[-VOUCH_KEEP:])
-    rel = _vouched_rel(kind, repo)
-    write(os.path.join(STATE, *rel.split("/")), (json.dumps(d, indent=0) + "\n").encode())
-    commit_state(f"vouch {kind} {repo} {new[-1][:12]}", [rel])
-    return new
+    rels = ([_vouched_rel(kind, repo)] if new else []) + ([_ssh_rel(repo)] if new_ssh else [])
+    for rel, data in zip(rels, ([d] if new else []) + ([sd] if new_ssh else [])):
+        write(os.path.join(STATE, *rel.split("/")),
+              (json.dumps(dict(list(data.items())[-VOUCH_KEEP:]), indent=0) + "\n").encode())
+    both = list(dict.fromkeys(new + new_ssh))
+    commit_state(f"vouch {kind} {repo} {both[-1][:12]}", rels)
+    return both
 
 
 def revouch(old: bytes, new: bytes) -> list[str]:
-    """Key rotation: every valid vouch re-made with the new key; the changed state paths."""
+    """Key rotation: every valid vouch re-made with the new key; the changed state paths (the PC
+    key's vouches, in vouched/pc-ssh, do not depend on the age key)."""
     changed = []
     for kind in VOUCH_KINDS:
         folder = os.path.join(STATE, VOUCHED, kind)

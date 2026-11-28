@@ -43,7 +43,7 @@
 
   dc claude pull|push [--quiet]   ~/.claude, memory and the projects' agent files
   dc trust                  sign the state repo's files as they are (after reading them)
-  dc vouched REPO SHA       exit 0 when a PC holding the age key vouched for that commit (web-boot.sh)
+  dc vouched REPO SHA       exit 0 when a PC (its signing key) vouched for that commit (web-boot.sh)
   dc account [save NAME | use NAME | next]
                             Claude Code accounts on this machine: save the signed-in one, switch
                             to another without the browser (settings, memory, sessions shared)
@@ -140,6 +140,8 @@ def setup(ci: bool, in_web: bool = False, preps: list[str] | None = None) -> int
         if not os.path.isfile(core.KEY):
             return 1
     core.ensure_key()
+    if not ci and not in_web:
+        core.ensure_signer()
     if broad:   # now narrow it: only the repos devcloud uses
         say("the browser token reaches every repo of your account; a fine-grained one reaches "
             "only the repos you pick")
@@ -392,7 +394,12 @@ def main(argv: list[str]) -> int:
             ap.add_argument("sha")
             a = ap.parse_args(rest)
             core.ensure_state()
-            return 0 if core.vouched(a.repo, a.sha, kind="pc") else 1
+            if core.vouched(a.repo, a.sha, kind="pc"):
+                return 0
+            if core.EPHEMERAL and core.signer_pub() is None:
+                say(f"no PC signing key pinned here: add {core.SIGNER_ENV} from `dc web-env` "
+                    "(on the PC) to this environment's variables")
+            return 1
         if cmd == "claude":
             ap.add_argument("action", choices=["pull", "push"])
             ap.add_argument("--quiet", action="store_true")

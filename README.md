@@ -121,9 +121,11 @@ Every command group, accounts, and the Claude Code web environment setup:
   expiry, and sessions warn from 14 days before it (not in web sessions, where the sandbox's
   own short-lived token answers). Web sessions get two narrower tokens: one for the projects
   and devcloud (Contents read, Actions and Secrets read/write) and one for the state repo only.
-- Code is vouched for: a web session fast-forwards devcloud only to commits a machine holding
-  the age key vouched for, and the PC brings in a web session's `claude/*` branch only when
-  that session vouched for it. A leaked token cannot push code that then runs on a machine.
+- Code is vouched for: a web session fast-forwards devcloud only to commits a PC signed (with
+  its own signing key, `.dc/pc-signer`, which never goes to a web session; the environment
+  pins its public half in `DC_PC_SIGNER`), and the PC brings in a web session's `claude/*`
+  branch only when that session vouched for it. A leaked token cannot push code that then
+  runs on a machine.
 - Recommended: a branch ruleset on each repo's main branch (no force-push, no deletion).
 - A project's Actions secret holds only the global groups it names in `DC_GLOBAL`. Workflows
   from forks never get it.
@@ -134,8 +136,15 @@ Every command group, accounts, and the Claude Code web environment setup:
 - `dc claude pull` writes only the paths `dc claude push` stores, and names every hook, tool
   or settings file it brings. Every file (hooks, CLAUDE.md, memory) is applied only when a
   machine holding the age key stored it, so the GitHub token alone cannot plant one;
-  `dc trust` signs what is stored after you have read it. Stored `.env` files are signed too:
-  age lets anyone with the public key encrypt one.
+  `dc trust` signs what is stored after you have read it. Hooks, tools and settings also need
+  the PC signing key (so does everything but plain notes: scripts, `web-setup.sh`): one a
+  web session stores (the age key alone) is not applied on a PC or in another web session
+  until you read it and run `dc trust` on the PC. A web environment without `DC_PC_SIGNER`
+  takes no such code and no devcloud update. Stored `.env` files are signed too: age lets
+  anyone with the public key encrypt one. Not covered: someone with the age key can put back
+  an older file a PC once signed, and a second PC that has not yet seen the signing key (run
+  `dc key join` there first) trusts the age key alone. `dc key add` sends the signing key only
+  when you type yes in a terminal.
 - The GitHub token goes to github.com only. Workflows run with a read-only `GITHUB_TOKEN`
   that is not left in the checkout, actions are pinned to commits, and the runner's `.env` is
   deleted before outputs upload.

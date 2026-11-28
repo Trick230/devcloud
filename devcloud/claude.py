@@ -297,6 +297,14 @@ def _push(inst: core.Instance, projects: list[core.Project], quiet: bool) -> Non
             sig = core.sign(rel, key)        # this machine's own copy: vouched for
             if sig:
                 changed.append(sig)
+            if not team and runs_code(rel) and core.has_signer():
+                try:   # code: a PC's own copy (a failure must not stop the commit below)
+                    sig = core.pc_sign_file(rel)
+                except (core.Fail, OSError) as e:
+                    sig = None
+                    say(f"claude push: {rel} not PC-signed ({e}); `dc trust` after fixing it")
+                if sig:
+                    changed.append(sig)
     if changed:
         core.commit_state(f"claude: {len(changed)} file(s)", changed)
     core.save_sync(sync)
@@ -316,7 +324,7 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
     sync = core.load_sync()
     key = _key()
     base = os.path.join(core.STATE, "claude")
-    written, conflicts, code, unsigned = 0, 0, [], []
+    written, conflicts, code, unsigned, not_pc = 0, 0, [], [], []
     got: list[tuple[str, str]] = []
     for rel in sorted("claude/" + r for r in _walk(base, ".") if not SKIP.search(r)):
         rel = rel.replace("claude/./", "claude/")
@@ -330,6 +338,9 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
             what = "take_state"   # a fresh sandbox's own defaults (settings.json) give way to the stored setup
         if what in ("take_state", "conflict") and not (key and core.signed(rel, key)):
             unsigned.append(rel.removeprefix("claude/"))
+            continue
+        if what in ("take_state", "conflict") and runs_code(rel) and not core.pc_signed(rel):
+            not_pc.append(rel.removeprefix("claude/"))   # code the age key alone vouches for
             continue
         if what == "conflict" and resolved(rel, local, sh, sync):
             continue                # merged by hand: the next push stores it
@@ -371,6 +382,12 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
     if unsigned:   # stored by something without the age key: never applied
         say(f"claude pull: NOT applied, stored without the age key (read the state repo's history; "
             f"`dc trust` if it was you): {', '.join(unsigned)}")
+    if not_pc and core.EPHEMERAL and core.signer_pub() is None:
+        say(f"claude pull: NOT applied, no PC signing key pinned here (add {core.SIGNER_ENV} from "
+            f"`dc web-env` on the PC to this environment's variables): {', '.join(not_pc)}")
+    elif not_pc:   # code a web session or a runner stored: a PC takes it only after reading it
+        say(f"claude pull: NOT applied, code not stored by a PC (a web session?): read it in the "
+            f"state repo, then `dc trust` here to take it: {', '.join(not_pc)}")
     return got
 
 
@@ -378,6 +395,12 @@ CODE_DIRS = ("tools", "hooks", "skills", "commands", "agents", "plugins")   # ru
 
 
 def runs_code(rel: str) -> bool:
-    parts = rel.split("/")
-    return (parts[-1] in ("settings.json", "statusline-command.sh")
-            or any(d in parts[:-1] for d in CODE_DIRS))
+    """Everything but plain notes counts as code (scripts, settings, web-setup.sh, a project's
+    helper scripts): a PC must have stored it. Notes: *.md/*.txt outside the code dirs,
+    keybindings.json and themes."""
+    parts = rel.split("/")   # claude/<kind>/<project or group>/...: a project's name is no dir
+    if any(d in parts[3:-1] for d in CODE_DIRS):
+        return True
+    if parts[-1] == "keybindings.json" or "themes" in parts[:-1]:
+        return False
+    return not parts[-1].endswith((".md", ".txt"))

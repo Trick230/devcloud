@@ -33,6 +33,30 @@ def _secret(text: str) -> str:
     return keys[0]
 
 
+SIGNER_RE = re.compile(r"-----BEGIN OPENSSH PRIVATE KEY-----[A-Za-z0-9+/=\s]+-----END OPENSSH PRIVATE KEY-----")
+
+
+def _signer_pub_of(priv: str) -> str:
+    """The public half of a signing key that came (written aside first: ssh-keygen reads files)."""
+    k = core.ssh_keygen()
+    if not k:
+        raise Fail("no ssh-keygen here to take the PC signing key")
+    aside = core.SIGNER + ".new"
+    core.write(aside, priv.encode() + b"\n", private=True)
+    try:
+        pub = core._pub_line(core.out(core.run([k, "-y", "-f", aside])))
+    finally:
+        os.remove(aside)
+    if not pub:
+        raise Fail("the PC signing key that came is not an ed25519 key")
+    return pub
+
+
+def _back(age_pub: str, signer: str | None) -> str:
+    """The code `dc key add` shows: both keys it sends."""
+    return team.key_code(age_pub if not signer else f"{age_pub}\n{signer}")
+
+
 def _wait(did: str) -> bool:
     say("waiting for the other machine (Ctrl+C stops; `dc key join` again later picks it up)")
     end = time.time() + WAIT
@@ -57,8 +81,11 @@ def join(code: str | None = None) -> None:
     """dc key join [CODE], on the machine without the key (CODE: the one `dc key add` showed)."""
     core.use(core.PERSONAL)
     core.ensure_state()
-    if os.path.isfile(core.KEY):
-        raise Fail(f"this machine already has the age key ({core.KEY})")
+    had_key = os.path.isfile(core.KEY)
+    if had_key and (os.path.isfile(core.SIGNER) or core.EPHEMERAL
+                    or not os.path.isfile(os.path.join(core.STATE, core.SIGNER_MARK))):
+        raise Fail(f"this machine already has the age key ({core.KEY})"
+                   + (f" and the PC signing key ({core.SIGNER})" if os.path.isfile(core.SIGNER) else ""))
     if not os.path.isfile(core.recipients()):
         raise Fail("the state repo has no key yet: `dc setup` here makes one")
     tmp = _tmp()
@@ -86,12 +113,20 @@ def join(code: str | None = None) -> None:
     if not code:
         raise Fail("`dc key join CODE` with the code `dc key add` showed")
     try:
-        key = _secret(core.run([core.tool("age"), "-d", "-i", tmp, sealed], check=False).stdout.decode())
+        text = core.run([core.tool("age"), "-d", "-i", tmp, sealed], check=False).stdout.decode()
+        key = _secret(text)
         kpub = core.out(core.run([core.tool("age-keygen"), "-y"], input=key.encode() + b"\n"))
-        why = None if team.key_code(kpub) == code else "the code does not match the key that came"
+        m = SIGNER_RE.search(text)
+        spriv = m.group(0) if m else None
+        spub = _signer_pub_of(spriv) if spriv else None
+        why = None if _back(kpub, spub) == code else "the code does not match the keys that came"
         if why is None and core.recipient_keys() != [kpub]:
             why = "the key that came is not the one the state repo's recipients.txt names"
-    except Fail:
+        if why is None and had_key and team._pub(core.KEY) != kpub:
+            why = "the age key that came is not this machine's"
+    except Fail as e:
+        if not core.ssh_keygen():
+            raise Fail(f"{e}: install OpenSSH (ssh-keygen), then `dc key join` again") from e
         why = "the answer cannot be opened"
     if why:
         # someone else may have written it: drop it and ask again
@@ -99,12 +134,17 @@ def join(code: str | None = None) -> None:
         _ask(did, pub)
         raise Fail(f"{why}; nothing was kept. Check the code on the other machine (someone else "
                    f"may have written the answer). Asked again: `dc key add {team.key_code(pub)}` there")
-    core.write(core.KEY, key.encode() + b"\n", private=True)
+    if not had_key:
+        core.write(core.KEY, key.encode() + b"\n", private=True)
     core.ensure_key()
+    if spriv and spub and not os.path.isfile(core.SIGNER) and not core.EPHEMERAL:
+        core.write(core.SIGNER, spriv.encode() + b"\n", private=True)
+        core.write(core.SIGNER + ".pub", f"{spub} devcloud-pc\n".encode())
     os.remove(tmp)   # before the push: the sealed copy stays in the state repo's history
     os.remove(sealed)
     core.commit_state(f"device joined {did}", [DIR])
-    say(f"the age key is on this machine now ({core.KEY})")
+    say(f"the age key is on this machine now ({core.KEY})"
+        + (f", and the PC signing key ({core.SIGNER})" if os.path.isfile(core.SIGNER) else ""))
 
 
 def add(code: str | None) -> None:
@@ -128,9 +168,21 @@ def add(code: str | None) -> None:
         raise Fail("no request with that code: run `dc key join` on the new machine first, and "
                    "check the code")
     did, pub = match
-    back = team.key_code(team._pub(core.KEY))   # this machine's key, not what a pull may bring
-    sealed = core.run([core.tool("age"), "-r", pub],
-                      input=_secret(core.read(core.KEY).decode()).encode() + b"\n").stdout
+    # this machine's keys, not what a pull may bring; the signing key goes to another PC only
+    # (a web session or a runner never runs `dc key join`: its keys come from the environment)
+    signer = core.signer_pub() if core.has_signer() else None
+    if signer and (team._ask("this also sends the PC signing key (what lets code run on your "
+                             "machines): only to a PC of yours you are setting up now. "
+                             "Type yes: ") or "").lower() != "yes":
+        # a prompt (a web session's text, an agent) must not get it sent: only someone typing
+        say("not sending the PC signing key (run `dc key add` in a terminal and type yes for "
+            "that); the age key goes alone")
+        signer = None
+    back = _back(team._pub(core.KEY), signer)
+    payload = _secret(core.read(core.KEY).decode()) + "\n"
+    if signer:
+        payload += core.read(core.SIGNER).decode().strip() + "\n"
+    sealed = core.run([core.tool("age"), "-r", pub], input=payload.encode()).stdout
     core.write(os.path.join(d, did + ".age"), sealed)
     os.remove(os.path.join(d, did + ".pub"))
     core.commit_state(f"device add {did}", [DIR])
