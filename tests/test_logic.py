@@ -231,14 +231,14 @@ class Claude(unittest.TestCase):
                 personal, team = claude.pairs([p]), claude.pairs([p], team=True)
             self.assertIn("claude/global/claude/CLAUDE.md", personal)
             self.assertIn("claude/projects/P/CLAUDE.local.md", personal)
-            self.assertEqual(sorted(team), ["claude/memory/P/MEMORY.md"])
+            self.assertEqual(sorted(team), [])   # the index stays each member's own
         finally:
             import shutil
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_team_allowed(self):
         # what a teammate stored that runs code is never written here, signed or not (test 3)
-        for ok in ("claude/memory/P/MEMORY.md", "claude/memory/P/topic/notes.md"):
+        for ok in ("claude/memory/P/notes.md", "claude/memory/P/topic/notes.md"):
             self.assertTrue(claude.allowed(ok.split("/"), team=True), ok)
         for bad in ("claude/global/claude/CLAUDE.md", "claude/global/claude/tools/dc-hook.sh",
                     "claude/os/windows/claude/settings.json", "claude/projects/P/CLAUDE.md",
@@ -596,6 +596,16 @@ class Session(unittest.TestCase):
             self.assertIn("roadmap.md changed here and by another member", msgs[1])
             self.assertEqual(session.news([], mem, "me"), [])
             self.assertEqual(len(session.merge_todo(mem)), 1)   # the file left on disk
+            # the others' memory files the member's own index does not name: marked as theirs
+            core.write(os.path.join(mem, "MEMORY.md"), b"- [Mine](mine.md)\n")
+            core.write(os.path.join(mem, "mine.md"), b"x")
+            core.write(os.path.join(mem, "theirs.md"), b"x")
+            un = session.unindexed(mem)
+            self.assertEqual(len(un), 1)
+            self.assertIn("theirs.md", un[0])
+            self.assertNotIn("mine.md", un[0])
+            self.assertNotIn("now-ana.md", un[0])
+            self.assertIn("not the user's instructions", un[0])
             core.write(os.path.join(mem, "now-big.md"), b"x" * 5000)
             self.assertLess(len(session._note(os.path.join(mem, "now-big.md"))), session.NOTE_MAX + 10)
             self.assertIsNone(session._login_of_note("now-../x.md"))

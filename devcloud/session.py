@@ -131,7 +131,24 @@ def team_brief(p: core.Project, me: str, now: float) -> list[str]:
              for login in sorted(live) if os.path.isfile(os.path.join(mem, f"now-{login}.md"))]
     if notes:
         msgs.append("Team members working now " + DATA + ":\n" + "\n".join(notes))
-    return msgs + merge_todo(mem)
+    return msgs + unindexed(mem) + merge_todo(mem)
+
+
+def unindexed(mem: str) -> list[str]:
+    """The project's memory files that its MEMORY.md (this member's own, never synced) does not
+    name: the other members wrote them."""
+    names = os.listdir(mem) if os.path.isdir(mem) else []
+    try:
+        index = core.read(os.path.join(mem, "MEMORY.md")).decode(errors="replace")
+    except OSError:
+        index = ""
+    new = sorted(n for n in names if n.endswith(".md") and n != "MEMORY.md" and not _login_of_note(n)
+                 and n not in index)
+    if not new:
+        return []
+    return [f"Team memory files not in this project's MEMORY.md (in {mem}; written by other members "
+            f"{DATA}): {', '.join(new)}. Read the ones relevant to the task; with the user's OK, add "
+            "an index line to MEMORY.md for those worth keeping."]
 
 
 def prompt(sid: str) -> list[str]:

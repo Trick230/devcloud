@@ -65,9 +65,13 @@ def _tracked(root: str) -> frozenset[str]:
 
 
 def team_ok(rel: str) -> bool:
-    """A file a team instance may hold: a project's memory, nothing that runs code."""
+    """A file a team instance may hold: a project's memory, nothing that runs code, and not its
+    MEMORY.md: Claude Code puts that index into every prompt as the user's own memory, so a
+    member's lines there would reach the others unmarked. Each member keeps their own; the
+    others' memory files reach the agent marked as their notes (session.team_brief, news)."""
     parts = rel.split("/")
-    return parts[:2] == ["claude", "memory"] and len(parts) > 3 and not runs_code(rel)
+    return (parts[:2] == ["claude", "memory"] and len(parts) > 3 and not runs_code(rel)
+            and parts[3:] != ["MEMORY.md"])
 
 
 def pairs(projects: list[core.Project], team: bool = False) -> dict[str, str]:

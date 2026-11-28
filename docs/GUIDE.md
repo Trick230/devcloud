@@ -165,7 +165,10 @@ dc key rotate --team ORG       # a new team key, after a member leaves (members 
 - **Memory.** When two members add lines to one memory file at the same time, both are kept
   (`git merge-file --union` against the last synced copy, kept in `.dc/teams/<org>/base/`).
   Any other change on both sides leaves the other copy as `<name>.dc-remote`, and the agent is
-  asked to merge it and delete it.
+  asked to merge it and delete it. The memory index, `MEMORY.md`, is not shared: Claude Code
+  puts it into every prompt as your own memory, so each member keeps theirs. At SessionStart
+  the agent hears which memory files the index does not name (the others wrote them), marked
+  as a colleague's notes, and adds index lines for the useful ones with your OK.
 - **Sessions.** Each member has a claim of their own (`sessions/<project>/<login>.json`). At
   SessionStart the agent hears who else is working ("ana (web, branch claude/x) 12 min ago")
   and reads their live notes; the two-sessions warning is only for your own other session. A

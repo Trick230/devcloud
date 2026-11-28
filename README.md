@@ -148,10 +148,11 @@ Every command group, accounts, and the Claude Code web environment setup:
   invites them. Someone who can write the state repo can neither take the key nor swap in a
   team key of their own. Everyone holding the team key reads everything the team stores:
   when a member leaves, `dc key rotate --team ORG` and remove their repo access.
-- A team's shared memory, live notes and agent files reach every member's agent: trust them
-  like a colleague's code, since a member can write instructions there (prompt injection). The
-  agent is told they are a colleague's notes, not your instructions. Files that run code
-  (hooks, scripts, settings) are never shared.
+- A team's shared memory files and live notes reach every member's agent: trust them like a
+  colleague's code, since a member can write instructions there (prompt injection). The agent
+  is told they are a colleague's notes, not your instructions; the memory index (`MEMORY.md`,
+  which Claude Code loads as your own memory), agent files and files that run code (hooks,
+  scripts, settings) are never shared.
 - On Windows, `.dc/` and the projects' `.env` files are readable by your user only (`dc setup`
   fixes older ones). Web boot reports have tokens, keys and `.env` values masked before they
   are stored.
