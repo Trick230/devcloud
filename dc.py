@@ -19,6 +19,8 @@
   dc team join ORG [KEYFILE|-]  this machine joins it (the key from a member, or DC_TEAM_KEY_<ORG>)
   dc team bind|unbind ORG   the current project uses the team's state (writes .devcloud.json:
                             commit it; each member binds once) / its personal state again
+  dc team who ORG           who is working on the team's projects now
+  dc team leave ORG         removes the team from this machine (unbind its projects first)
 
   dc secrets pull|push      the project's .env <-> the state repo (lines after `# dc: local`
                             stay here); --force on a conflict
@@ -218,7 +220,7 @@ def main(argv: list[str]) -> int:
                 say(f"trust: the team {t}'s state")
         ap = argparse.ArgumentParser(prog=f"dc {cmd}")
         if cmd == "team":
-            ap.add_argument("action", choices=["init", "join", "bind", "unbind"])
+            ap.add_argument("action", choices=["init", "join", "bind", "unbind", "who", "leave"])
             ap.add_argument("org")
             ap.add_argument("keyfile", nargs="?")
             a = ap.parse_args(rest)
@@ -232,6 +234,10 @@ def main(argv: list[str]) -> int:
                     say(f"{p.name} bound to {a.org}: commit and push {core.PROJECT_FILE}")
                 else:
                     say(f"{p.name} bound to {a.org} on this machine")
+            elif a.action == "who":
+                print("\n".join(team.who(a.org)))
+            elif a.action == "leave":
+                team.leave(a.org)
             else:
                 team.unbind(core.need_project(), a.org)
                 say(f"unbound; remove {core.PROJECT_FILE} from the project too, or it stops dc")

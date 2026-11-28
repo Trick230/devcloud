@@ -1,4 +1,5 @@
 """The pure parts: three-way merge, .env split and parse, Drive paths, Claude slugs."""
+import json
 import os
 import subprocess
 import sys
@@ -660,6 +661,29 @@ class Instances(unittest.TestCase):
                 self.assertEqual(core.instance_for(self.p).team, "foreshock-grid")
                 # the boot report never holds the team's key
                 self.assertNotIn("1ABC", core.redact("k=AGE-SECRET-KEY-1ABC", core.secret_values()))
+
+    def test_who_leave(self):
+        from devcloud import team
+        inst = self.join("foreshock-grid")
+        now = time.time()
+        core.write(os.path.join(inst.state, "sessions", "fg", "ana.json"),
+                   json.dumps({"where": "web", "branch": "claude/x", "time": now - 120}).encode())
+        core.write(os.path.join(inst.state, "sessions", "fg", "rui.json"),
+                   json.dumps({"where": "linux", "time": now - 3 * 3600}).encode())
+        self.assertEqual(team.active(inst.state, now), ["fg: ana (web, branch claude/x) 2 min ago"])
+        inst.bind("foreshock-grid/fg", self.proj)
+        with self.assertRaises(core.Fail):   # bound projects first
+            team.leave("foreshock-grid")
+        inst.bind("foreshock-grid/fg", on=False)
+        team.leave("foreshock-grid")
+        self.assertFalse(os.path.exists(inst.dir))
+
+    def test_gc_token(self):
+        from devcloud import run
+        inst = self.join("foreshock-grid")
+        self.assertEqual(run._instance_of("Foreshock-Grid/fg").team, "foreshock-grid")
+        self.assertIs(run._instance_of("me/x"), core.PERSONAL)
+        self.assertIsNotNone(inst)
 
     def test_two_recipients(self):   # test 9: a second key in the team's recipients.txt
         inst = self.join("foreshock-grid")

@@ -150,3 +150,39 @@ def bind(p: core.Project, org: str) -> bool:
 
 def unbind(p: core.Project, org: str) -> None:
     _need_joined(org).bind(p.repo or "", on=False)
+
+
+def active(state: str, now: float) -> list[str]:
+    """Who is working on the team's projects: one line per live claim (sessions/<proj>/<login>.json)."""
+    from devcloud import session
+    lines = []
+    root = os.path.join(state, "sessions")
+    for proj in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+        folder = os.path.join(root, proj)
+        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            c = session._load(os.path.join(folder, name)) if name.endswith(".json") else None
+            age = now - float((c or {}).get("time", 0))
+            if c and age < session.ACTIVE:
+                branch = f", branch {c['branch']}" if c.get("branch") else ""
+                lines.append(f"{proj}: {name[:-5]} ({c.get('where')}{branch}) {int(age // 60)} min ago")
+    return lines
+
+
+def who(org: str) -> list[str]:
+    inst = _need_joined(org)
+    core.use(inst)
+    core.ensure_state()
+    import time
+    return active(inst.state, time.time()) or [f"nobody is working on {inst.team}'s projects"]
+
+
+def leave(org: str) -> None:
+    """Removes the team from this machine (its state clone, key, token, bindings, merge bases).
+    The key it held still opens what the team stored: the others should rotate it."""
+    inst = _need_joined(org)
+    if inst.bound():
+        raise Fail(f"{', '.join(inst.bound())} still bound to {inst.team} here: `dc team unbind "
+                   f"{inst.team}` in each (and remove its {core.PROJECT_FILE}) first")
+    remove_tree(inst.dir)
+    say(f"left {inst.team} on this machine. You still know its key: ask a member to run "
+        f"`dc key rotate --team {inst.team}` and to remove your access to {inst.repo}")

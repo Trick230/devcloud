@@ -155,26 +155,41 @@ def gc_repos(every: bool) -> list[str]:
     if every:
         repos.append(f"{core.owner()}/devcloud")
         repos += [e["repo"] for e in core.registry().values() if e.get("repo")]
+        repos += [r for inst in core.joined() for r in inst.bound()]
     return list(dict.fromkeys(repos))
+
+
+def _instance_of(repo: str) -> core.Instance:
+    """A team's repos need the team's token (a fine-grained token covers one owner)."""
+    owner = repo.split("/")[0].lower()
+    return next((i for i in core.joined() if i.team == owner), core.PERSONAL)
 
 
 def gc(repos: list[str], dry: bool) -> int:
     """Trims each repo's Actions history to what prune keeps (`dc gc`)."""
-    total = 0
+    total, saved = 0, core.INSTANCE
     for repo in repos:
-        r = core.gh("api", "--paginate", f"repos/{repo}/actions/runs?per_page=100",
-                    "-q", ".workflow_runs[]", check=False)
-        if r.returncode:
-            say(f"{repo}: runs not readable, skipped")
-            continue
-        runs = [json.loads(s) for s in core.out(r).splitlines() if s.strip()]
-        ids = prune(runs, time.time())
-        n = 0 if dry else sum(core.gh("api", "-X", "DELETE", f"repos/{repo}/actions/runs/{i}",
-                                      check=False).returncode == 0 for i in ids)
-        if ids:
-            say(f"{repo}: {len(runs)} runs, {'would delete' if dry else 'deleted'} {len(ids) if dry else n}")
-        total += n
+        core.use(_instance_of(repo))
+        try:
+            total += _gc(repo, dry)
+        finally:
+            core.use(saved)
     return total
+
+
+def _gc(repo: str, dry: bool) -> int:
+    r = core.gh("api", "--paginate", f"repos/{repo}/actions/runs?per_page=100",
+                "-q", ".workflow_runs[]", check=False)
+    if r.returncode:
+        say(f"{repo}: runs not readable, skipped")
+        return 0
+    runs = [json.loads(s) for s in core.out(r).splitlines() if s.strip()]
+    ids = prune(runs, time.time())
+    n = 0 if dry else sum(core.gh("api", "-X", "DELETE", f"repos/{repo}/actions/runs/{i}",
+                                  check=False).returncode == 0 for i in ids)
+    if ids:
+        say(f"{repo}: {len(runs)} runs, {'would delete' if dry else 'deleted'} {len(ids) if dry else n}")
+    return n
 
 
 _STAMP = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ?")
