@@ -707,6 +707,73 @@ class Instances(unittest.TestCase):
                 # the boot report never holds the team's key
                 self.assertNotIn("1ABC", core.redact("k=AGE-SECRET-KEY-1ABC", core.secret_values()))
 
+    def test_invite(self):
+        # join leaves a request, add answers it only with the requester's code, join opens the invite
+        from devcloud import team
+        g = lambda *a, cwd=None: subprocess.run(["git", "-c", "core.autocrlf=false", *a], cwd=cwd,
+                                                check=True, capture_output=True)
+        keygen = lambda path: (core.run([core.tool("age-keygen"), "-o", path]),
+                               core.out(core.run([core.tool("age-keygen"), "-y", path])))[1]
+        gh = os.path.join(self.tmp, "gh")
+        bare = os.path.join(gh, "foreshock-grid", "devcloud-state.git")
+        os.makedirs(bare)
+        g("init", "-q", "--bare", "-b", "main", bare)
+        roles = {}
+        for who in ("me", "ana"):
+            os.makedirs(os.path.join(self.tmp, who))
+            roles[who] = keygen(os.path.join(self.tmp, who, "personal.txt"))
+        mine = os.path.join(self.tmp, "me", "teams", "foreshock-grid")
+        os.makedirs(mine)
+        team_pub = keygen(os.path.join(mine, "age-key.txt"))
+        g("clone", "-q", bare, os.path.join(mine, "state"))
+        core.write(os.path.join(mine, "state", "recipients.txt"), team_pub.encode() + b"\n")
+        st = os.path.join(mine, "state")
+        g("add", "recipients.txt", cwd=st)
+        g("-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "-m", "init", cwd=st)
+        g("push", "-q", "origin", "HEAD:main", cwd=st)
+        g("branch", "-q", "--set-upstream-to=origin/main", cwd=st)
+
+        def as_(who):
+            core.use(core.PERSONAL)
+            return [unittest.mock.patch.object(core, "TEAMS", os.path.join(self.tmp, who, "teams")),
+                    unittest.mock.patch.object(core.PERSONAL, "key", os.path.join(self.tmp, who, "personal.txt")),
+                    unittest.mock.patch.object(core, "whoami", return_value=who)]
+        common = [unittest.mock.patch.object(core, "GH", gh), unittest.mock.patch.object(core, "EPHEMERAL", False),
+                  unittest.mock.patch.object(core, "gh_token", return_value="t")]
+        for c in common:
+            c.start()
+            self.addCleanup(c.stop)
+        self.addCleanup(core.use, core.PERSONAL)
+
+        def run(who, fn, *a):
+            ps = as_(who)
+            for c in ps:
+                c.start()
+            try:
+                return fn(*a)
+            finally:
+                for c in reversed(ps):
+                    c.stop()
+                core.use(core.PERSONAL)
+        run("ana", team.join, "foreshock-grid")    # no invite: a request
+        ana_dir = os.path.join(self.tmp, "ana", "teams", "foreshock-grid")
+        self.assertFalse(os.path.exists(os.path.join(ana_dir, "state")))
+        self.assertFalse(os.path.exists(os.path.join(ana_dir, "age-key.txt")))
+        code = roles["ana"][-team.CODE:]
+        with self.assertRaisesRegex(core.Fail, "does not match"):
+            run("me", team.add, "foreshock-grid", "ana", roles["me"][-team.CODE:])
+        run("me", team.add, "foreshock-grid", "ana", code.upper())
+        self.assertTrue(os.path.isfile(os.path.join(st, "invites", "ana.age")))
+        self.assertFalse(os.path.exists(os.path.join(st, "requests", "ana.pub")))
+        run("ana", team.join, "foreshock-grid")    # the invite: joined
+        self.assertEqual(core.read(os.path.join(ana_dir, "age-key.txt")), core.read(os.path.join(mine, "age-key.txt")).splitlines()[-1] + b"\n")
+        self.assertFalse(os.path.exists(os.path.join(ana_dir, "state", "invites", "ana.age")))
+        with self.assertRaisesRegex(core.Fail, "no request"):
+            run("me", team.add, "foreshock-grid", "ana", code)
+        with self.assertRaisesRegex(core.Fail, "not a GitHub token"):
+            with unittest.mock.patch.object(sys, "stdin", __import__("io").StringIO("nope")):
+                team.store_token("foreshock-grid")
+
     def test_who_leave(self):
         from devcloud import team
         inst = self.join("foreshock-grid")

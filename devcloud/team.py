@@ -2,7 +2,13 @@
 .dc/teams/<org>/state) with its own age key, for the projects bound to it.
 
   init ORG      creates the private repo and the team's key (one member, once)
-  join ORG      clones it here with the key a member gave you (stdin, a file or DC_TEAM_KEY_<ORG>)
+  join ORG      clones it here and takes the team key from an invite to your own age key; without
+                one, leaves a request (your public key) and prints its code for a member
+  add ORG LOGIN CODE  a member answers a request: CODE (the end of the requester's public key,
+                which they tell you themselves) proves the request is theirs; the team key goes
+                into invites/<login>.age, encrypted to that key alone
+  join ORG KEYFILE|-  or with the key itself (a file, stdin, or DC_TEAM_KEY_<ORG>)
+  token ORG     stores a GitHub token for the team's repos (stdin), when the usual one cannot
   bind ORG      ties the current project to the team: writes its .devcloud.json (commit it)
                 and records the binding on this machine (each member runs it once)
   unbind ORG    the project is personal again on this machine
@@ -11,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 
@@ -37,17 +44,18 @@ def remove_tree(path: str) -> None:
         shutil.rmtree(path, onexc=retry) if sys.version_info >= (3, 12) else shutil.rmtree(path, onerror=retry)
 
 
-def _key_text(inst: core.Instance, source: str | None) -> str:
+CODE = 10                                     # characters of a public key read out (~50 bits)
+PUB_RE = re.compile(r"age1[02-9ac-hj-np-z]{58}")   # an age X25519 recipient
+
+
+def _key_text(inst: core.Instance, source: str | None) -> str | None:
+    """The team key given to join, or None: then an invite brings it."""
     if source:
         text = sys.stdin.read() if source == "-" else core.read(source).decode()
     elif os.environ.get(inst.key_env):
         text = os.environ[inst.key_env]
-    elif not sys.stdin.isatty():
-        text = sys.stdin.read()
     else:
-        raise Fail(f"dc team join {inst.team} KEYFILE (or - for stdin, or set {inst.key_env}): "
-                   "the key a member printed with `dc key --team "
-                   f"{inst.team}`")
+        return None
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     if not any(ln.startswith("AGE-SECRET-KEY-") for ln in lines):
         raise Fail("no AGE-SECRET-KEY- line in the key given")
@@ -102,24 +110,119 @@ def init(org: str) -> None:
         say(f"team init failed: {inst.repo} was created but holds nothing; delete it on GitHub "
             "before running init again")
         raise
-    say(f"team {org}: key in {inst.key}. Give it to each member over a private channel "
-        f"(`dc key --team {org}` prints it); they run `dc team join {org}`. Then `dc team bind "
-        f"{org}` in each project the team shares")
+    say(f"team {org} created. Each member runs `dc team join {org}` and tells you the code it "
+        f"prints; you answer with `dc team add {org} LOGIN CODE`. The org's repos use the team by "
+        "themselves")
+
+
+def _pub(key_file: str) -> str:
+    return core.out(core.run([core.tool("age-keygen"), "-y", key_file]))
+
+
+def token_help(inst: core.Instance) -> str:
+    from urllib.parse import urlencode
+    q = urlencode({"name": f"devcloud {inst.team}", "target_name": inst.team, "expires_in": "90",
+                   "description": f"devcloud: the {inst.team} team's repos", "contents": "write",
+                   "actions": "write", "secrets": "write", "workflows": "write"})
+    return (f"your GitHub token cannot reach {inst.repo}. Make one for the organisation "
+            f"(choose its repositories: {inst.repo} and the team's projects): "
+            f"https://github.com/settings/personal-access-tokens/new?{q} , then paste it into "
+            f"`dc team token {inst.team}` (or ask an owner to give you access to {inst.repo})")
+
+
+def _clone(inst: core.Instance) -> None:
+    try:
+        core.ensure_state()
+    except Fail as e:
+        raise Fail(f"{e}\n{token_help(inst)}") from None
 
 
 def join(org: str, source: str | None = None) -> None:
     inst = core.Instance(core.check_org(org))
     key = _key_text(inst, source)
     _fresh(inst)
+    invite = None
     try:
-        core.write(inst.key, key.encode(), private=True)
         core.use(inst)
-        core.ensure_state()
+        _clone(inst)
+        if key is None:
+            me = core.whoami()
+            invite = os.path.join(inst.state, "invites", me + ".age")
+            if not os.path.isfile(invite):
+                _request(inst, me)
+                _undo(inst)
+                return
+            personal = core.PERSONAL.key
+            if not os.path.isfile(personal):
+                raise Fail(f"no personal age key ({personal}) to open the invite: `dc setup` first")
+            text = core.run([core.tool("age"), "-d", "-i", personal, invite]).stdout.decode()
+            keys = [ln.strip() for ln in text.splitlines() if ln.strip().startswith("AGE-SECRET-KEY-")]
+            if len(keys) != 1:
+                raise Fail(f"{invite} holds no age key")
+            key = keys[0] + "\n"
+        core.write(inst.key, key.encode(), private=True)
         core.ensure_key()       # the key must be the one recipients.txt names
+        if invite:
+            os.remove(invite)   # opened: it served its purpose
+            core.commit_state(f"team join {os.path.basename(invite)[:-4]}", ["invites"])
     except BaseException:
         _undo(inst)
         raise
-    say(f"joined {org} ({inst.state}); `dc team bind {org}` in each project of the team")
+    say(f"joined {org} ({inst.state}); its own repos now use the team by themselves. A project "
+        f"of the team outside the organisation: `dc team bind {org}` in it")
+
+
+def _request(inst: core.Instance, me: str) -> None:
+    """Leaves this machine's public key for a member to invite, and prints the code they check."""
+    personal = core.PERSONAL.key
+    if not os.path.isfile(personal):
+        raise Fail(f"no personal age key ({personal}): `dc setup` first")
+    pub = _pub(personal)
+    core.write(os.path.join(inst.state, "requests", me + ".pub"), pub.encode() + b"\n")
+    core.commit_state(f"team request {me}", ["requests"])
+    say(f"asked to join {inst.team}. Tell a member yourself (a call or a chat, not through "
+        f"GitHub): `dc team add {inst.team} {me} {pub[-CODE:]}`. Then run `dc team join "
+        f"{inst.team}` again")
+
+
+def add(org: str, login: str | None, code: str | None) -> None:
+    inst = _need_joined(org)
+    if not login or not code:
+        raise Fail(f"dc team add {org} LOGIN CODE (the code `dc team join` printed for them)")
+    login = core.check_org(login.strip())
+    core.use(inst)
+    core.ensure_state()
+    req = os.path.join(inst.state, "requests", login + ".pub")
+    try:
+        pub = core.read(req).decode().strip()
+    except OSError:
+        raise Fail(f"no request from {login}: they run `dc team join {org}` first") from None
+    if not PUB_RE.fullmatch(pub):
+        raise Fail(f"{req} holds no age public key")
+    if pub[-CODE:] != code.strip().lower():
+        raise Fail(f"the code does not match {login}'s request: someone else may have written it. "
+                   f"Ask {login} for the code `dc team join {org}` printed, and run join again")
+    sealed = core.run([core.tool("age"), "-r", pub], input=core.read(inst.key)).stdout
+    core.write(os.path.join(inst.state, "invites", login + ".age"), sealed)
+    os.remove(req)
+    core.commit_state(f"team add {login}", ["invites", "requests"])
+    say(f"invited {login}: they run `dc team join {org}` again")
+
+
+def store_token(org: str) -> None:
+    inst = core.Instance(core.check_org(org))
+    if sys.stdin.isatty():
+        import getpass
+        t = getpass.getpass(f"GitHub token for {inst.team} (hidden): ")
+    else:
+        t = sys.stdin.read()
+    t = t.strip()
+    if not re.fullmatch(r"(github_pat_|gh[pousr]_)[A-Za-z0-9_]{20,}", t):
+        raise Fail("that is not a GitHub token")
+    os.makedirs(inst.dir, exist_ok=True)
+    core.restrict(inst.dir)
+    core.write(inst.token, t.encode() + b"\n", private=True)
+    say(f"token stored in {inst.token}; it is used for {inst.team}'s state and repos")
 
 
 def _need_joined(org: str) -> core.Instance:

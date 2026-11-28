@@ -16,7 +16,10 @@
   dc key [rotate] --team ORG    the same for a team's key
 
   dc team init ORG          a team's state repo (<org>/devcloud-state) and key, once
-  dc team join ORG [KEYFILE|-]  this machine joins it (the key from a member, or DC_TEAM_KEY_<ORG>)
+  dc team join ORG          this machine joins it: an invite to your key, else a request and a code
+  dc team add ORG LOGIN CODE  invites a requester (the code they told you proves the request)
+  dc team join ORG KEYFILE|-  joins with the team key itself (or DC_TEAM_KEY_<ORG>)
+  dc team token ORG         stores a GitHub token for the team's repos (stdin)
   dc team bind|unbind ORG   the current project uses the team's state (writes .devcloud.json:
                             commit it; each member binds once) / its personal state again
   dc team who ORG           who is working on the team's projects now
@@ -145,7 +148,12 @@ def check() -> int:
     print(f"age key  : {ok(os.path.isfile(core.KEY) or os.environ.get('DC_AGE_KEY'))}")
     for t in core.joined():
         print(f"team     : {t.team} (key {ok(os.path.isfile(t.key) or os.environ.get(t.key_env))}"
-              f", bound: {', '.join(t.bound()) or 'none'})")
+              f", projects here: {', '.join(t.bound()) or 'none'})")
+        reqs = sorted(n[:-4] for n in os.listdir(os.path.join(t.state, "requests"))
+                      if n.endswith(".pub")) if os.path.isdir(os.path.join(t.state, "requests")) else []
+        if reqs:
+            print(f"           waiting to join: {', '.join(reqs)} (`dc team add {t.team} LOGIN CODE`, "
+                  "with the code each tells you)")
     if st and (os.path.isfile(core.KEY) or os.environ.get("DC_AGE_KEY")):
         core.ensure_key()
         g = secrets.parse(secrets.state_text(secrets.GLOBAL) or "")
@@ -220,14 +228,19 @@ def main(argv: list[str]) -> int:
                 say(f"trust: the team {t}'s state")
         ap = argparse.ArgumentParser(prog=f"dc {cmd}")
         if cmd == "team":
-            ap.add_argument("action", choices=["init", "join", "bind", "unbind", "who", "leave"])
+            ap.add_argument("action", choices=["init", "join", "add", "token", "bind", "unbind", "who", "leave"])
             ap.add_argument("org")
             ap.add_argument("keyfile", nargs="?")
+            ap.add_argument("code", nargs="?")
             a = ap.parse_args(rest)
             if a.action == "init":
                 team.init(a.org)
             elif a.action == "join":
                 team.join(a.org, a.keyfile)
+            elif a.action == "add":
+                team.add(a.org, a.keyfile, a.code)
+            elif a.action == "token":
+                team.store_token(a.org)
             elif a.action == "bind":
                 p = core.need_project()
                 if team.bind(p, a.org):
