@@ -166,6 +166,62 @@ def _key() -> bytes | None:
         return None
 
 
+def _lines(data: bytes | None) -> list[str] | None:
+    if data is None or b"\0" in data:
+        return None
+    try:
+        return data.decode().splitlines(keepends=True)
+    except UnicodeDecodeError:
+        return None
+
+
+def _only_adds(base: list[str], new: list[str]) -> bool:
+    import difflib
+    ops = difflib.SequenceMatcher(None, base, new, autojunk=False).get_opcodes()
+    return all(op in ("equal", "insert") for op, *_ in ops)
+
+
+def merge(base: bytes | None, local: bytes, remote: bytes) -> bytes | None:
+    """Both sides' lines, when each only added lines to base (two members noting something at
+    once); None for anything else (an edit, a removal, binary, no base): a .dc-remote then."""
+    b, mine, theirs = _lines(base), _lines(local), _lines(remote)
+    if b is None or mine is None or theirs is None or not (_only_adds(b, mine) and _only_adds(b, theirs)):
+        return None
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        paths = []
+        for name, data in (("local", local), ("base", base or b""), ("remote", remote)):
+            paths.append(os.path.join(d, name))
+            with open(paths[-1], "wb") as f:
+                f.write(data)
+        r = subprocess.run(["git", "merge-file", "--union", "-p", *paths], capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def _base(rel: str) -> str:
+    """A team instance's copy of what this machine last synced of rel (the merge base)."""
+    return os.path.join(core.INSTANCE.dir, "base", *rel.split("/"))
+
+
+def _mergeable(team: bool, rel: str) -> bool:
+    return team and rel.startswith("claude/memory/")
+
+
+def _synced(team: bool, rel: str, data: bytes) -> None:
+    if _mergeable(team, rel) and core.file_sha(_base(rel)) != core.sha(data):
+        core.write(_base(rel), data)
+
+
+def _try_merge(team: bool, rel: str, local: str, stored: str) -> bytes | None:
+    if not _mergeable(team, rel):
+        return None
+    try:
+        base = core.read(_base(rel))
+    except OSError:
+        base = None
+    return merge(base, core.read(local), core.read(stored))
+
+
 def groups() -> list[tuple[core.Instance, list[core.Project]]]:
     """The known projects by state instance, the personal one first (always, for ~/.claude).
     A project whose binding is wrong goes nowhere until it is fixed."""
@@ -221,13 +277,20 @@ def _push(inst: core.Instance, projects: list[core.Project], quiet: bool) -> Non
         what = core.decide(lh, sync.get(rel), sh)
         if what == "conflict" and resolved(rel, local, sh, sync):
             what = "take_local"
+        if what == "conflict" and key and core.signed(rel, key):
+            merged = _try_merge(team, rel, local, stored)
+            if merged is not None:   # both added lines: the union, here and stored
+                core.write(local, merged)
+                lh, what = core.file_sha(local), "take_local"
         if what == "take_local":
             core.write(stored, core.read(local))
             changed.append(rel)
             sync[rel] = lh
             sync.pop(rel + "#conflict", None)
+            _synced(team, rel, core.read(local))
         elif what == "same" and lh:
             sync[rel] = lh
+            _synced(team, rel, core.read(local))
         elif what == "conflict":
             conflicts.append(rel)
         if key and what in ("take_local", "same") and lh:
@@ -268,8 +331,17 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
             continue
         if what == "conflict" and resolved(rel, local, sh, sync):
             continue                # merged by hand: the next push stores it
+        if what == "conflict":
+            merged = _try_merge(team, rel, local, stored)
+            if merged is not None:   # both added lines: the union here, the next push stores it
+                core.write(local, merged)
+                sync[rel] = sh
+                _synced(team, rel, core.read(stored))
+                written += 1
+                continue
         if what == "take_state":
             core.write(local, core.read(stored))
+            _synced(team, rel, core.read(stored))
             if rel.startswith("claude/projects/"):
                 parts = rel.split("/")
                 _exclude(projects[parts[2]].root, "/".join(parts[3:]))
@@ -279,6 +351,7 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
                 code.append(rel.removeprefix("claude/"))
         elif what == "same":
             sync[rel] = sh
+            _synced(team, rel, core.read(stored))
         elif what == "conflict":
             core.write(local + ".dc-remote", core.read(stored))
             sync[rel + "#conflict"] = sh

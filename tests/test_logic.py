@@ -223,6 +223,54 @@ class Claude(unittest.TestCase):
             self.assertIsNone(claude._from_state("claude/projects/P/.claude/settings.json", projects, team=True))
             self.assertIsNotNone(claude._from_state("claude/projects/P/.claude/settings.json", projects))
 
+    def test_merge(self):
+        base = b"# notes\n- a\n"
+        got = claude.merge(base, base + b"- mine\n", base + b"- theirs\n")   # test 5
+        self.assertIn(b"- mine\n", got)
+        self.assertIn(b"- theirs\n", got)
+        self.assertEqual(got.count(b"- a\n"), 1)
+        self.assertIsNone(claude.merge(base, b"# notes\n- b\n", base + b"- t\n"))  # an edit
+        self.assertIsNone(claude.merge(base, b"# notes\n", base + b"- t\n"))        # a removal
+        self.assertIsNone(claude.merge(b"\0bin", b"\0bin1", b"\0bin2"))              # test 6: binary
+        self.assertIsNone(claude.merge(None, b"x\n", b"y\n"))                         # no base
+
+    def test_team_pull_merges(self):
+        # two members added memory at once: both lines here, no .dc-remote; binary: .dc-remote
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        saved = core.INSTANCE
+        try:
+            inst = core.Instance("t", base=os.path.join(tmp, "team"))
+            root = os.path.join(tmp, "proj")
+            os.makedirs(root)
+            p = core.Project(root, "P", "t/p")
+            mem = os.path.join(tmp, ".claude", "projects", claude.slug(root), "memory")
+            cases = {"notes.md": (b"- a\n", b"- a\n- mine\n", b"- a\n- theirs\n"),
+                     "blob.bin": (b"\0a", b"\0b", b"\0c")}
+            core.use(inst)
+            sync = {}
+            for name, (base, mine, theirs) in cases.items():
+                rel = f"claude/memory/P/{name}"
+                core.write(os.path.join(inst.state, *rel.split("/")), theirs)
+                core.write(os.path.join(mem, name), mine)
+                core.write(claude._base(rel), base)
+                sync[rel] = core.sha(base)
+            core.save_sync(sync)
+            with unittest.mock.patch.object(core, "home", return_value=tmp), \
+                    unittest.mock.patch.object(core, "ensure_state"), \
+                    unittest.mock.patch.object(claude, "_key", return_value=b"k"), \
+                    unittest.mock.patch.object(core, "signed", return_value=True), \
+                    unittest.mock.patch.object(claude, "_tracked", return_value=frozenset()):
+                claude._pull(inst, [p], True)
+            self.assertEqual(core.read(os.path.join(mem, "notes.md")).count(b"- "), 3)
+            self.assertFalse(os.path.exists(os.path.join(mem, "notes.md.dc-remote")))
+            self.assertEqual(core.read(os.path.join(mem, "blob.bin")), b"\0b")
+            self.assertTrue(os.path.exists(os.path.join(mem, "blob.bin.dc-remote")))
+        finally:
+            core.use(saved)
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_runs_code(self):
         for rel in ("claude/global/claude/settings.json", "claude/global/claude/tools/dc-hook.sh",
                     "claude/projects/P/.claude/hooks/x.py"):
