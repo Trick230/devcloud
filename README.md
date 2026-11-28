@@ -50,8 +50,11 @@ installed outside its own folder.
 
 ## Installation
 
+Fork this repository first: devcloud works for the owner of its own GitHub copy (your
+`<you>/devcloud-state`, and the jobs' workflow comes from `<you>/devcloud`).
+
 ```sh
-git clone https://github.com/<owner>/devcloud && cd devcloud
+git clone https://github.com/<you>/devcloud && cd devcloud
 ./dc setup          # Windows: .\dc setup
 ```
 

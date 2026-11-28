@@ -12,6 +12,15 @@ web environment in detail. `dc help` lists every option.
 - Windows 10/11 or Linux, x64 or ARM64
 - `git`, and `bash` (Git Bash on Windows)
 - A GitHub account; optionally a Google account (Drive), Modal and Kaggle accounts (GPU)
+- Your own fork of devcloud, cloned (the fork's owner owns the state repo and the jobs)
+
+### First steps
+
+1. Fork devcloud, clone the fork, `./dc setup` (GitHub sign-in in the browser; creates the
+   private `<you>/devcloud-state`, the age key and the Claude Code hooks).
+2. In each project: `dc secrets push` (if it has a `.env`), then `dc init`; `dc run -- CMD` works.
+3. Optional: `dc drive login` (Drive), `dc secrets set --global MODAL_TOKEN_ID=.. MODAL_TOKEN_SECRET=..`
+   or `KAGGLE_USERNAME=.. KAGGLE_KEY=..` (GPU), `dc web-env` (Claude Code web), `dc team join ORG`.
 
 ## Commands
 
@@ -29,7 +38,8 @@ dc key rotate                   # new age key, every stored secret re-encrypted
 ### Google Drive
 
 ```sh
-dc drive login ID SECRET        # once, with your own OAuth client (Desktop app, published)
+dc drive login [ID SECRET]      # once; ID SECRET: your own OAuth client (Desktop app,
+                                # published) instead of rclone's shared one
 dc drive push media/            # project files -> Drive, recorded in the manifest (no .env, keys, .git/)
 dc drive pull                   # everything in the manifest, verified by sha256
 dc drive ls refs                # also: get REMOTE [DIR], put LOCAL REMOTE, forget PATH
