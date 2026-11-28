@@ -118,6 +118,38 @@ def ask_token(path: str, link: str, repos: str, check, new: bool = False) -> str
         core.say(f"that token was refused ({why}): check its repositories and permissions, or paste another")
 
 
+def clipboard(text: str) -> bool:
+    """text on the system clipboard (False: no clipboard tool here)."""
+    import shutil
+    import subprocess
+    for cmd in (["clip.exe"], ["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
+        # clip.exe reads the console's code page: plain ASCII here (keys, URLs, a script)
+        if shutil.which(cmd[0]) and subprocess.run(cmd, input=text.encode(), check=False).returncode == 0:
+            return True   # else the next tool (wl-copy fails in an X11 session)
+    return False
+
+
+def copy_env(text: str) -> None:
+    """dc web-env --copy: each block of env_text() on the clipboard in turn, Enter between."""
+    if not core.tty():
+        raise core.Fail("dc web-env --copy waits for Enter between the blocks: run it in a terminal")
+    blocks = [b.split("\n", 1) for b in text.strip("\n").split("\n\n")]
+    try:
+        for head, *body in blocks:
+            if not body or not head.endswith(":"):
+                core.say(head)   # a plain note (where to go, which repos to select)
+                continue
+            if not clipboard(body[0] + "\n"):
+                raise core.Fail("no clipboard tool (clip.exe, pbcopy, wl-copy, xclip): `dc web-env` prints it")
+            input(f"copied: {head[:-1]}. Paste it into the environment, then Enter ")
+    except EOFError:
+        pass
+    finally:
+        clipboard("")   # the key and tokens do not stay on the clipboard (Ctrl+C too)
+    if core.WIN:
+        core.say("a clipboard history (Win+V) may still hold the key: clear it there if it is on")
+
+
 def env_text() -> str:
     o = core.owner()
     sha = core.head_sha(core.ROOT)

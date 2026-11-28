@@ -319,3 +319,54 @@ def relay(p: core.Project | None, spec: str, ins: list[str], out: str, args: lis
     finally:
         drive.rclone("purge", drive.remote(p, base), check=False)
         drive.rclone("rmdirs", drive.remote(p, "gpu-relay"), check=False)   # gone once empty
+
+
+def login(provider: str) -> None:
+    """dc gpu login modal|kaggle: the provider's token through its own sign-in, stored in the
+    global secrets (every machine and job gets it from there)."""
+    if not core.tty():
+        raise Fail("dc gpu login signs in through the browser: run it in a terminal")
+    if provider == "modal":
+        exe = cli("modal")
+        if not exe:
+            raise Fail("could not install the modal CLI")
+        cfg = os.environ.get("MODAL_CONFIG_PATH") or os.path.expanduser("~/.modal.toml")
+        if subprocess.run([exe, "token", "new"], check=False).returncode != 0:   # the browser; writes cfg
+            raise Fail("modal token new did not finish")
+        import tomllib
+        try:
+            with open(cfg, "rb") as f:
+                profiles = [v for v in tomllib.load(f).values() if isinstance(v, dict) and v.get("token_id")]
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            raise Fail(f"could not read the Modal token from {cfg}: {e}") from None
+        prof = next((v for v in profiles if v.get("active")), profiles[0] if len(profiles) == 1 else None)
+        if not prof:
+            raise Fail(f"no active Modal profile in {cfg}")
+        secrets.set_global({"MODAL_TOKEN_ID": prof["token_id"], "MODAL_TOKEN_SECRET": prof["token_secret"]})
+        say("Modal token stored in the global secrets")
+        return
+    import webbrowser
+    start = time.time()
+    url = "https://www.kaggle.com/settings/account"
+    say(f"Kaggle: {url} > API > Create Legacy API Key: the browser downloads kaggle.json. "
+        "Waiting for it in Downloads (Ctrl+C stops)")
+    webbrowser.open(url)
+    down = os.path.join(os.path.expanduser("~"), "Downloads")
+    found, data = None, {}
+    while not (isinstance(data, dict) and data.get("username") and data.get("key")):
+        if time.time() - start > 600:
+            raise Fail(f"no new kaggle.json with a username and key in {down}: "
+                       "`dc secrets set --global KAGGLE_USERNAME=.. KAGGLE_KEY=..`")
+        time.sleep(2)
+        names = os.listdir(down) if os.path.isdir(down) else []
+        found = next((os.path.join(down, n) for n in names if n.startswith("kaggle") and n.endswith(".json")
+                      and os.path.getmtime(os.path.join(down, n)) >= start - 5), None)
+        try:   # a browser may make the file empty first and fill it at the end
+            with open(found or "", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            data = {}
+    secrets.set_global({"KAGGLE_USERNAME": data["username"], "KAGGLE_KEY": data["key"]})
+    say("Kaggle token stored in the global secrets")
+    if run._yes(f"delete {found} (the key is stored now)?"):
+        os.remove(found)

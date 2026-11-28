@@ -12,17 +12,20 @@ web environment in detail. `dc help` lists every option.
 - Windows 10/11 or Linux, x64 or ARM64
 - `git`, and `bash` (Git Bash on Windows)
 - A GitHub account; optionally a Google account (Drive), Modal and Kaggle accounts (GPU)
-- Your own fork of devcloud, cloned (the fork's owner owns the state repo and the jobs)
+- A clone of devcloud (`dc setup` makes it your own fork: the fork's owner owns the state repo
+  and the jobs)
 
 ### First steps
 
-1. Fork devcloud, clone the fork, `./dc setup` (GitHub sign-in in the browser; creates the
+1. Clone devcloud, `./dc setup` (GitHub sign-in in the browser; forks devcloud to your account
+   if the clone is not yours already, after asking; creates the
    private `<you>/devcloud-state`, the age key and the Claude Code hooks; then it offers a
    fine-grained token for only the repos you pick, through a pre-filled GitHub page).
 2. In each project: `dc init` (the workflow, its push, and the `.env` stored and set as the
    Actions secret); `dc run -- CMD` works.
-3. Optional: `dc drive login` (Drive), `dc secrets set --global MODAL_TOKEN_ID=.. MODAL_TOKEN_SECRET=..`
-   or `KAGGLE_USERNAME=.. KAGGLE_KEY=..` (GPU), `dc web-env` (Claude Code web), `dc team join ORG`.
+3. Optional: `dc drive login` (Drive), `dc gpu login modal` or `dc gpu login kaggle` (GPU: the
+   browser sign-in, the token goes into the global secrets), `dc web-env` (Claude Code web),
+   `dc team join ORG`.
 
 ## Commands
 
@@ -178,7 +181,8 @@ dc key rotate --team ORG       # a new team key, after a member leaves (members 
 ## Claude Code web environments
 
 Create one environment per Claude account. `dc web-env` prints everything to paste into
-claude.ai, with the real values: variables, setup script and network allowlist. A token it
+claude.ai, with the real values: variables, setup script and network allowlist (`--copy`
+puts each block on the clipboard in turn, and clears it at the end). A token it
 does not have yet is asked for: it opens GitHub's token page already filled in (name,
 owner, permissions, 90 days), you pick the repositories and paste the token, and it is checked
 against the repo it must reach before it is kept.

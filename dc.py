@@ -45,7 +45,8 @@
   dc account [save NAME | use NAME | next]
                             Claude Code accounts on this machine: save the signed-in one, switch
                             to another without the browser (settings, memory, sessions shared)
-  dc web-env                what to paste into claude.ai for a web environment (per account)
+  dc web-env [--copy]       what to paste into claude.ai for a web environment (per account);
+                            --copy puts each block on the clipboard in turn
   dc token [pc|web|state]   a new fine-grained GitHub token through its pre-filled page (this
                             machine's; web: DC_GH_TOKEN, state: DC_GH_STATE_TOKEN of web sessions)
   dc report push FILE       a web session's boot report into the state repo (dc-hook.sh)
@@ -66,6 +67,7 @@
   dc gpu [--long] [--gpu TYPE] JOB.json --in FILE... --out DIR [-- ARGS...]
                             one GPU job on Modal, then Kaggle, then Colab (manual); JOB.json
                             and the script's contract: devcloud/gpu.py
+  dc gpu login modal|kaggle the provider's token through its browser sign-in, into the global secrets
 """
 from __future__ import annotations
 
@@ -114,9 +116,9 @@ def prep(specs: list[str]) -> None:
         say(f"prep {repo}: {'ok' if rc == 0 else f'failed ({rc})'}")
 
 
-def setup(ci: bool, web: bool = False, preps: list[str] | None = None) -> int:
+def setup(ci: bool, in_web: bool = False, preps: list[str] | None = None) -> int:
     core.setup_tools()
-    if web:
+    if in_web:
         web_hooks()
         prep(preps or [])
         return 0
@@ -128,6 +130,7 @@ def setup(ci: bool, web: bool = False, preps: list[str] | None = None) -> int:
             # the browser sign-in would wait forever in a sandbox setup script or a job
             raise Fail("no GitHub token: set DC_GH_TOKEN (in a web sandbox: the environment's variables)")
         broad = core.login()
+    core.own_fork(lambda q: core.tty() and run._yes(q))
     core.ensure_state()   # the broad token can still create the state repo
     core.ensure_key()
     if broad:   # now narrow it: only the repos devcloud uses
@@ -221,6 +224,9 @@ def main(argv: list[str]) -> int:
             web.renew(kind)
             return 0
         if cmd == "web-env":
+            if "--copy" in rest:
+                web.copy_env(web.env_text())
+                return 0
             sys.stdout.write(web.env_text())
             return 0
         if cmd == "key":
@@ -250,7 +256,7 @@ def main(argv: list[str]) -> int:
 
         if cmd in ("secrets", "drive", "report", "gpu", "run", "brief", "trust") and not core.CI:
             core.use(core.instance_for(core.project()))   # a team project: the team's state
-            glob = (cmd == "drive" and rest[:1] == ["login"]) or (cmd == "secrets" and "--global" in rest)
+            glob = (cmd in ("drive", "gpu") and rest[:1] == ["login"]) or (cmd == "secrets" and "--global" in rest)
             t = core.INSTANCE.team
             if t and glob and "--team" not in rest:
                 raise Fail(f"this project uses the team {t}'s state, which every member reads: add "
@@ -411,6 +417,13 @@ def main(argv: list[str]) -> int:
             return 0
         if cmd == "init":
             run.init(core.need_project())
+            return 0
+        if cmd == "gpu" and rest[:1] == ["login"]:
+            if rest[1:] not in (["modal"], ["kaggle"]):
+                raise Fail("dc gpu login modal|kaggle")
+            core.ensure_state()
+            core.ensure_key()
+            gpu.login(rest[1])
             return 0
         if cmd == "gpu":
             ap.add_argument("job")

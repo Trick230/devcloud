@@ -35,6 +35,34 @@ class CommitState(unittest.TestCase):
         self.assertEqual([c for c in calls if c in ("pull", "push")], ["pull", "push", "pull", "push"])
 
 
+class OwnFork(unittest.TestCase):
+    def test_fork(self):
+        calls, origin = [], ["https://github.com/Me/devcloud.git"]
+        P = unittest.mock.patch.object
+
+        def fake(name):
+            def f(*a, **k):
+                calls.append((name, a))
+                cmd = a[0] if name == "run" else a
+                text = (origin[0] if "get-url" in cmd else "me/devcloud" if name == "gh" else "u") + "\n"
+                return subprocess.CompletedProcess(a, 0, text.encode(), b"")
+            return f
+        env = {k: v for k, v in os.environ.items() if k != "DC_OWNER"}
+        with unittest.mock.patch.dict(os.environ, env, clear=True), P(core, "whoami", lambda: "me"),                 P(core, "gh", fake("gh")), P(core, "git", fake("git")), P(core, "run", fake("run")):
+            core.own_fork(lambda q: self.fail("asked"))   # one's own (any case): nothing to do
+            origin[0] = "https://github.com/Up/dc-fork.git"
+            with self.assertRaises(core.Fail):
+                core.own_fork(lambda q: False)
+            core.own_fork(lambda q: True)
+        names = [c[1] for c in calls]
+        self.assertIn(("api", "-X", "POST", "repos/Up/dc-fork/forks", "-f", "name=devcloud", "-q", ".full_name"), names)
+        self.assertTrue(any("repos/me/devcloud/actions/permissions" in a for a in names))
+        seturl = next(i for i, a in enumerate(names) if "set-url" in a[0])
+        fetch = next(i for i, a in enumerate(names) if "fetch" in a)
+        self.assertLess(fetch, seturl)   # origin moves last: a run cut short redoes every step
+        self.assertEqual(names[seturl][0][-1], "https://github.com/me/devcloud.git")
+
+
 class TokenExpiry(unittest.TestCase):
     def test_web_none(self):
         with unittest.mock.patch.dict(os.environ, {"CLAUDE_CODE_REMOTE": "true", "DC_GH_TOKEN": "x"}):

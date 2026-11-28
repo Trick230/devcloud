@@ -428,6 +428,53 @@ def owner() -> str:
     return m.group(1)
 
 
+def own_fork(ask) -> None:
+    """A clone of someone else's devcloud would put the state repo, the jobs' workflow and the
+    vouches under their account: offers a fork of it (ask(question) -> bool), fetches it, turns
+    its Actions on (jobs call its run.yml) and only then points origin at it (the old origin
+    becomes upstream), so a run cut short does all of it again."""
+    if os.environ.get("DC_OWNER"):
+        return
+    url = out(run(["git", "-C", ROOT, "remote", "get-url", "origin"], check=False))
+    m = re.search(r"github\.com[:/]([^/]+)/([^/]+?)(?:\.git)?/?$", url)
+    if not m:
+        return
+    me = whoami()
+    src = f"{m.group(1)}/{m.group(2)}"
+    if m.group(1).lower() == me or out(gh("api", f"repos/{src}", "-q", ".permissions.admin",
+                                          check=False)) == "true":
+        return   # one's own, or an organisation's one runs (devcloud is named after its owner)
+    by_hand = (f'fork it on GitHub as {me}/devcloud, then `git -C "{ROOT}" remote set-url origin '
+               f"{GH}/{me}/devcloud.git` (or set DC_OWNER to the owner devcloud works for)")
+    say(f"this devcloud is a clone of {src}: your state, jobs and vouches belong in your own fork")
+    if not ask(f"fork {src} to {me}/devcloud and use it?"):
+        raise Fail(by_hand)
+    # GitHub answers with the fork it made, or the one of this network the account has already;
+    # everything else (jobs, web sessions) looks for <owner>/devcloud
+    r = gh("api", "-X", "POST", f"repos/{src}/forks", "-f", "name=devcloud", "-q", ".full_name", check=False)
+    fork = out(r)
+    if r.returncode != 0 or fork.lower() != f"{me}/devcloud":
+        err = (r.stderr or b"").decode(errors="replace").strip()[-200:]
+        raise Fail(f"GitHub did not make {me}/devcloud ({fork or err or 'no answer'}; a fine-grained "
+                   f"token cannot fork, and an existing fork keeps its name): {by_hand}")
+    end = time.time() + 180
+    while not out(git("ls-remote", "-q", f"{GH}/{fork}.git", "HEAD", check=False)):   # copied yet
+        if time.time() > end:
+            raise Fail(f"{fork} is not ready yet: `dc setup` again in a minute")
+        time.sleep(3)
+    # the fork's own branches, not the upstream ones origin/* held (dc init checks HEAD in them)
+    git("-C", ROOT, "fetch", "-q", "--prune", f"{GH}/{fork}.git", "+refs/heads/*:refs/remotes/origin/*")
+    r = gh("api", "-X", "PUT", f"repos/{fork}/actions/permissions", "-F", "enabled=true",
+           "-f", "allowed_actions=all", check=False)
+    ssh = url.startswith("git@")   # the user's own git push keeps its credentials
+    run(["git", "-C", ROOT, "remote", "set-url", "origin", f"git@github.com:{fork}.git" if ssh else f"{GH}/{fork}.git"])
+    if run(["git", "-C", ROOT, "remote", "get-url", "upstream"], check=False).returncode != 0:
+        run(["git", "-C", ROOT, "remote", "add", "upstream", url])
+    say(f"devcloud now uses {fork} (upstream: {src}). If its Actions page says workflows are "
+        f"off on this fork, turn them on there: {GH}/{fork}/actions"
+        + ("" if r.returncode == 0 else " (dc could not set its Actions permissions)"))
+
+
 def state_repo() -> str:
     return INSTANCE.repo if INSTANCE.team else f"{owner()}/devcloud-state"
 
