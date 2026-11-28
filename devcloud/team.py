@@ -135,6 +135,9 @@ def bind(p: core.Project, org: str) -> bool:
     if not p.repo:
         raise Fail(f"{p.name} has no GitHub origin to bind")
     org = inst.team
+    if p.repo.partition("/")[0].lower() == org:   # the org's own repo follows the team by itself
+        inst.bind(p.repo, p.root)
+        return False
     declared = core.declared_team(p.root)
     if declared not in (None, org):
         raise Fail(f"{p.name}'s {core.PROJECT_FILE} names the team {declared}")
@@ -179,8 +182,9 @@ def leave(org: str) -> None:
     """Removes the team from this machine (its state clone, key, token, bindings, merge bases).
     The key it held still opens what the team stored: the others should rotate it."""
     inst = _need_joined(org)
-    if inst.bound():
-        raise Fail(f"{', '.join(inst.bound())} still bound to {inst.team} here: `dc team unbind "
+    others = [r for r in inst.bound() if r.partition("/")[0] != inst.team]   # the org's own follow it
+    if others:
+        raise Fail(f"{', '.join(others)} still bound to {inst.team} here: `dc team unbind "
                    f"{inst.team}` in each (and remove its {core.PROJECT_FILE}) first")
     remove_tree(inst.dir)
     say(f"left {inst.team} on this machine. You still know its key: ask a member to run "

@@ -652,6 +652,7 @@ class Instances(unittest.TestCase):
         self.proj = os.path.join(self.tmp, "proj")
         os.makedirs(self.proj)
         self.p = core.Project(self.proj, "fg", "foreshock-grid/Foreshock-Grid")
+        self.q = core.Project(self.proj, "fg", "ana/fg")   # a repo outside the org
         patch = unittest.mock.patch.object(core, "TEAMS", os.path.join(self.tmp, "teams"))
         patch.start()
         self.addCleanup(patch.stop)
@@ -692,10 +693,11 @@ class Instances(unittest.TestCase):
         core.write(os.path.join(inst.state, "sessions", "fg", "rui.json"),
                    json.dumps({"where": "linux", "time": now - 3 * 3600}).encode())
         self.assertEqual(team.active(inst.state, now), ["fg: ana (web, branch claude/x) 2 min ago"])
-        inst.bind("foreshock-grid/fg", self.proj)
+        inst.bind("foreshock-grid/fg", self.proj)   # the org's own: no obstacle
+        inst.bind("ana/fg", self.proj)
         with self.assertRaises(core.Fail):   # bound projects first
             team.leave("foreshock-grid")
-        inst.bind("foreshock-grid/fg", on=False)
+        inst.bind("ana/fg", on=False)
         team.leave("foreshock-grid")
         self.assertFalse(os.path.exists(inst.dir))
 
@@ -731,22 +733,38 @@ class Instances(unittest.TestCase):
         with unittest.mock.patch.object(core, "owner", return_value="me"):
             self.assertEqual(core.state_repo(), "me/devcloud-state")
 
+    def test_org_auto(self):
+        # the org's own repos follow its team once joined: no bind, no .devcloud.json
+        self.assertIs(core.instance_for(self.p), core.PERSONAL)
+        self.join("foreshock-grid")
+        self.assertEqual(core.instance_for(self.p).team, "foreshock-grid")
+        self.assertIs(core.instance_for(self.q), core.PERSONAL)   # not the org's
+        with unittest.mock.patch.object(core, "EPHEMERAL", False):
+            core.register(self.p)   # its path in the local bindings, for claude sync
+        self.assertEqual(core.Instance("foreshock-grid").bindings(), {"foreshock-grid/foreshock-grid": self.proj})
+        with unittest.mock.patch.dict(os.environ, {"CLAUDE_CODE_REMOTE": "1"}):
+            inst = core.Instance("foreshock-grid")
+            os.environ.pop(inst.key_env, None)
+            self.assertIs(core.instance_for(self.p), core.PERSONAL)   # web without the team's key
+            with unittest.mock.patch.dict(os.environ, {inst.key_env: "AGE-SECRET-KEY-1A"}):
+                self.assertEqual(core.instance_for(self.p).team, "foreshock-grid")
+
     def test_team(self):
         self.declare('{"state": "foreshock-grid/devcloud-state"}')
         with self.assertRaisesRegex(core.Fail, "not joined"):    # never joins by itself
-            core.instance_for(self.p)
+            core.instance_for(self.q)
         inst = self.join("foreshock-grid")
         with self.assertRaisesRegex(core.Fail, "not bound"):     # a pulled file alone is not enough
-            core.instance_for(self.p)
-        inst.bind("Foreshock-Grid/foreshock-grid")
-        got = core.instance_for(self.p)
+            core.instance_for(self.q)
+        inst.bind("ana/fg")
+        got = core.instance_for(self.q)
         self.assertEqual((got.team, got.repo), ("foreshock-grid", "foreshock-grid/devcloud-state"))
         self.assertEqual(got.state, os.path.join(core.TEAMS, "foreshock-grid", "state"))
         self.assertEqual((got.key_env, got.token_env),
                          ("DC_TEAM_KEY_FORESHOCK_GRID", "DC_GH_STATE_TOKEN_FORESHOCK_GRID"))
         os.remove(os.path.join(self.proj, core.PROJECT_FILE))  # removed while bound: stop
         with self.assertRaisesRegex(core.Fail, "bound to the team"):
-            core.instance_for(self.p)
+            core.instance_for(self.q)
 
     def test_bad_file(self):
         for text in ("[]", "nope", '{"state": "x/other"}', '{"state": "../x/devcloud-state"}', '{}'):
@@ -757,18 +775,18 @@ class Instances(unittest.TestCase):
     def test_bind(self):
         from devcloud import team
         with self.assertRaisesRegex(core.Fail, "not joined"):
-            team.bind(self.p, "foreshock-grid")
+            team.bind(self.q, "foreshock-grid")
         self.join("foreshock-grid")
-        self.assertTrue(team.bind(self.p, "foreshock-grid"))   # wrote .devcloud.json
+        self.assertTrue(team.bind(self.q, "foreshock-grid"))   # wrote .devcloud.json
         self.assertEqual(core.declared_team(self.proj), "foreshock-grid")
-        self.assertEqual(core.instance_for(self.p).team, "foreshock-grid")
-        self.assertFalse(team.bind(self.p, "foreshock-grid"))  # a member binding the committed file
+        self.assertEqual(core.instance_for(self.q).team, "foreshock-grid")
+        self.assertFalse(team.bind(self.q, "foreshock-grid"))  # a member binding the committed file
         self.join("other")
         with self.assertRaisesRegex(core.Fail, "names the team"):
-            team.bind(self.p, "other")
-        team.unbind(self.p, "foreshock-grid")
+            team.bind(self.q, "other")
+        team.unbind(self.q, "foreshock-grid")
         with self.assertRaisesRegex(core.Fail, "not bound"):
-            core.instance_for(self.p)
+            core.instance_for(self.q)
 
     def test_names(self):
         self.declare('{"state": "Foreshock-Grid/devcloud-state"}')   # GitHub ignores case

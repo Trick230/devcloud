@@ -506,35 +506,44 @@ def declared_team(root: str) -> str | None:
 
 
 def instance_for(p: "Project | None") -> Instance:
-    """The project's state instance. No .devcloud.json: personal, unless a team bound the repo
-    here (then the file was removed: stop rather than sync its memory into the personal state).
-    With one: that team, which this machine must have joined and bound the repo to. A web
-    sandbox (nothing lasting to join or bind) uses the team when its environment holds the
-    team's key (DC_TEAM_KEY_<ORG>): the user put it there, and ensure_key still checks it is
-    the state repo's single recipient."""
+    """The project's state instance. A repo owned by an organisation whose team this machine
+    joined: that team, by itself (only its members can make the org's repos). Else, without a
+    .devcloud.json: personal, unless a team bound the repo here (then the file was removed:
+    stop rather than sync its memory into the personal state). With one: that team, which this
+    machine must have joined, and bound the repo to unless the org owns it. A web sandbox
+    (nothing lasting to join or bind) uses a team for the org's own repos when its environment
+    holds the team's key (DC_TEAM_KEY_<ORG>): the user put it there, and ensure_key still
+    checks it is the state repo's single recipient."""
     if p is None:
         return PERSONAL
     org = declared_team(p.root)
     repo = (p.repo or "").lower()
+    owner = repo.partition("/")[0]
+    web = bool(os.environ.get("CLAUDE_CODE_REMOTE")) and not CI
+    if org is None and owner and ORG_RE.fullmatch(owner):
+        mine = Instance(owner)
+        if (os.environ.get(mine.key_env, "").strip() if web
+                else os.path.isdir(os.path.join(mine.state, ".git"))):
+            org = owner
     if org is None:
-        teams = [i.team for i in joined() if repo and repo in i.bound()]
+        teams = [i.team for i in joined() if repo and repo in i.bound() and owner != i.team]
         if teams:
             raise Fail(f"{p.name} is bound to the team {teams[0]} here but has no {PROJECT_FILE}: "
                        f"restore it, or `dc team unbind {teams[0]}` to make it personal again")
         return PERSONAL
     inst = Instance(org)
-    if os.environ.get("CLAUDE_CODE_REMOTE") and not CI:
+    if web:
         if not os.environ.get(inst.key_env, "").strip():
             raise Fail(f"{p.name}'s {PROJECT_FILE} names the team {org}: set {inst.key_env} (and "
                        f"{inst.token_env}) in this web environment (`dc web-env` on a member's PC)")
-        if repo.partition("/")[0] != org:   # nothing here to bind: only the org's own repos
+        if owner != org:   # nothing here to bind: only the org's own repos
             raise Fail(f"{p.name}'s {PROJECT_FILE} names the team {org}, but {repo or 'its repo'} "
                        f"is not {org}'s: a web session uses a team only for the team's repos")
         return inst
     if not os.path.isdir(os.path.join(inst.state, ".git")):
         raise Fail(f"{p.name}'s {PROJECT_FILE} names the team {org}, which this machine has not "
                    f"joined (`dc team join {org}`, if you are a member)")
-    if not repo or repo not in inst.bound():
+    if owner != org and (not repo or repo not in inst.bound()):
         raise Fail(f"{p.name}'s {PROJECT_FILE} names the team {org}, but it is not bound here: "
                    f"if that is right, `dc team bind {org}` in the project")
     return inst
@@ -996,14 +1005,20 @@ def registry() -> dict:
 
 
 def register(p: Project) -> None:
-    """Remembers where the project lives on this OS (not for sandboxes or CI), in the personal
-    registry only: a team project's path stays in its local binding (bound.json)."""
-    if EPHEMERAL or INSTANCE.team:
+    """Remembers where the project lives on this OS (not for sandboxes or CI): a team project
+    in its team's local bindings (bound.json, never in the team's state), the rest in the
+    personal registry."""
+    if EPHEMERAL:
         return
     try:
-        if declared_team(p.root) is not None:
-            return
+        inst = instance_for(p)
     except Fail:
+        return
+    if inst.team:
+        if p.repo and inst.bindings().get(p.repo.lower()) != p.root:
+            inst.bind(p.repo, p.root)
+        return
+    if INSTANCE.team:   # STATE is a team's now: the personal registry is not there
         return
     reg = registry()
     e = reg.setdefault(p.name, {})
