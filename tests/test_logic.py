@@ -836,9 +836,10 @@ class Instances(unittest.TestCase):
         os.makedirs(self.proj)
         self.p = core.Project(self.proj, "fg", "foreshock-grid/Foreshock-Grid")
         self.q = core.Project(self.proj, "fg", "ana/fg")   # a repo outside the org
-        patch = unittest.mock.patch.object(core, "TEAMS", os.path.join(self.tmp, "teams"))
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (unittest.mock.patch.object(core, "TEAMS", os.path.join(self.tmp, "teams")),
+                      unittest.mock.patch.object(core, "CI", False)):   # same on a runner
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def tearDown(self):
         import shutil
@@ -1019,7 +1020,8 @@ class Instances(unittest.TestCase):
         self.assertNotIn(b"PRIVATE KEY", text)
         os.remove(sealed)
         core.git("add", "-A", cwd=os.path.join(dirs["old"], "state"))
-        core.git("commit", "-qm", "drop", cwd=os.path.join(dirs["old"], "state"))
+        core.git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "drop",
+                 cwd=os.path.join(dirs["old"], "state"))
         core.git("push", "-q", cwd=os.path.join(dirs["old"], "state"))
         run("new", device.join)   # asks again
         confirm["v"] = "yes"
