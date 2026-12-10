@@ -212,6 +212,24 @@ class Claude(unittest.TestCase):
                     "claude/memory/../x/y", "claude/projects/P/.claude/settings.local.json", "secrets/x"):
             self.assertFalse(claude.allowed(bad.split("/")), bad)
 
+    def test_self_project(self):
+        # devcloud's own clone syncs its agent memory as the project "devcloud", in the personal
+        # state, once even when it is also registered; core.project still leaves it out
+        me = claude.self_project()
+        self.assertIsNotNone(me)
+        self.assertEqual((me.name, me.root), ("devcloud", os.path.normpath(core.ROOT)))
+        other = core.Project("/x/other", "other", "o/other")
+        with unittest.mock.patch.object(core, "use"), unittest.mock.patch.object(core, "ensure_state"), \
+                unittest.mock.patch.object(core, "instance_for", return_value=core.PERSONAL):
+            for known, root in (([other], os.path.normpath(core.ROOT)),
+                                ([other, core.Project("/y/devcloud", "devcloud", None)], "/y/devcloud")):
+                with unittest.mock.patch.object(core, "known_projects", return_value=known):
+                    (inst, ps), = claude.groups()
+                    self.assertIs(inst, core.PERSONAL)
+                    self.assertEqual([p.root for p in ps if p.name == "devcloud"], [root])
+                    self.assertEqual(ps[0], other)
+        self.assertIsNone(core.project(core.ROOT))
+
     def test_team_pairs(self):
         # a team instance never gets ~/.claude, CLAUDE.local.md, settings.local.json or MEMORY.md;
         # it shares the project's CLAUDE.md, .claude/, .agents/ and internal/

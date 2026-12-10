@@ -8,6 +8,9 @@
   projects/<proj>/ the project's agent files and private docs that git does not track
                   (CLAUDE.md, CLAUDE.local.md, .claude/, .agents/, internal/)
 
+devcloud's own clone is the project "devcloud" here (self_project), so its memory and agent
+files follow the user between machines too; everywhere else (secrets, runs, sessions) it is no project.
+
 Never credentials (.credentials.json), sessions, history or caches. Each file is
 merged three-way against what this machine last synced (.dc/sync.json): a side that did not
 change takes the other; a file changed on both sides keeps the local copy and writes the
@@ -240,7 +243,19 @@ def groups() -> list[tuple[core.Instance, list[core.Project]]]:
             say(f"claude: {p.name} not synced: {e}")
             continue
         by.setdefault(team, []).append(p)
-    return [(core.PERSONAL, by.pop(None))] + [(core.Instance(t), ps) for t, ps in sorted(by.items())]
+    personal = by.pop(None)
+    me = self_project()
+    if me and me.name not in {p.name for p in personal}:
+        personal.append(me)
+    return [(core.PERSONAL, personal)] + [(core.Instance(t), ps) for t, ps in sorted(by.items())]
+
+
+def self_project() -> core.Project | None:
+    """devcloud's own clone as the project "devcloud", for its agent memory and files only
+    (core.project leaves it out); None when it is no git clone."""
+    if not os.path.exists(os.path.join(core.ROOT, ".git")):
+        return None
+    return core.Project(os.path.normpath(core.ROOT), "devcloud", None)
 
 
 def _each(fn, quiet: bool) -> None:
