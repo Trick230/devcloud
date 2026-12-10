@@ -213,14 +213,15 @@ class Claude(unittest.TestCase):
             self.assertFalse(claude.allowed(bad.split("/")), bad)
 
     def test_team_pairs(self):
-        # a team instance never gets ~/.claude, settings, CLAUDE.local.md or code (tests 2 and 4)
+        # a team instance never gets ~/.claude, CLAUDE.local.md, settings.local.json or MEMORY.md;
+        # it shares the project's CLAUDE.md, .claude/, .agents/ and internal/
         import tempfile
         tmp = tempfile.mkdtemp()
         try:
             root = os.path.join(tmp, "proj")
             files = [".claude/agents/a.md", ".claude/settings.json", ".claude/settings.local.json",
                      ".claude/hooks/x.sh", ".claude/tools/t.py", ".agents/notes.md", "CLAUDE.md",
-                     "CLAUDE.local.md"]
+                     "CLAUDE.local.md", "internal/plan.md"]
             for f in files:
                 core.write(os.path.join(root, *f.split("/")), b"x")
             core.write(os.path.join(tmp, ".claude", "CLAUDE.md"), b"global")
@@ -231,28 +232,32 @@ class Claude(unittest.TestCase):
                 personal, team = claude.pairs([p]), claude.pairs([p], team=True)
             self.assertIn("claude/global/claude/CLAUDE.md", personal)
             self.assertIn("claude/projects/P/CLAUDE.local.md", personal)
-            self.assertEqual(sorted(team), [])   # the index stays each member's own
+            self.assertEqual(sorted(team), [f"claude/projects/P/{f}" for f in (
+                ".agents/notes.md", ".claude/agents/a.md", ".claude/hooks/x.sh", ".claude/settings.json",
+                ".claude/tools/t.py", "CLAUDE.md", "internal/plan.md")])   # the index stays each member's own
+            self.assertIn("claude/projects/P/internal/plan.md", personal)
         finally:
             import shutil
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_team_allowed(self):
-        # what a teammate stored that runs code is never written here, signed or not (test 3)
-        for ok in ("claude/memory/P/notes.md", "claude/memory/P/topic/notes.md"):
+        # a team shares the project's agent files and private docs, never anyone's personal setup
+        for ok in ("claude/memory/P/notes.md", "claude/memory/P/topic/notes.md", "claude/projects/P/CLAUDE.md",
+                   "claude/projects/P/.claude/settings.json", "claude/projects/P/.claude/hooks/x.sh",
+                   "claude/projects/P/.claude/tools/x.py", "claude/projects/P/.claude/agents/a.md",
+                   "claude/projects/P/.claude/skills/s/SKILL.md", "claude/projects/P/.claude/commands/c.md",
+                   "claude/projects/P/.agents/x.md", "claude/projects/P/internal/pitch/deck.md"):
             self.assertTrue(claude.allowed(ok.split("/"), team=True), ok)
         for bad in ("claude/global/claude/CLAUDE.md", "claude/global/claude/tools/dc-hook.sh",
-                    "claude/os/windows/claude/settings.json", "claude/projects/P/CLAUDE.md",
-                    "claude/projects/P/CLAUDE.local.md", "claude/projects/P/.claude/settings.json",
-                    "claude/projects/P/.claude/settings.local.json", "claude/projects/P/.claude/hooks/x.sh",
-                    "claude/projects/P/.claude/tools/x.py", "claude/memory/P/hooks/x.sh",
-                    "claude/projects/P/.claude/agents/a.md", "claude/projects/P/.claude/skills/s/SKILL.md",
-                    "claude/projects/P/.claude/commands/c.md", "claude/projects/P/.agents/x.md",
-                    "claude/memory/P/skills/s/SKILL.md"):
+                    "claude/os/windows/claude/settings.json", "claude/projects/P/CLAUDE.local.md",
+                    "claude/projects/P/.claude/settings.local.json", "claude/memory/P/hooks/x.sh",
+                    "claude/memory/P/skills/s/SKILL.md", "claude/memory/P/MEMORY.md",
+                    "claude/projects/P/tools/x.py", "claude/projects/P/internal", "claude/projects/P/.git/hooks/x"):
             self.assertFalse(claude.allowed(bad.split("/"), team=True), bad)
         projects = {"P": core.Project("/r", "P", None)}
-        with unittest.mock.patch.object(claude, "_tracked", return_value=frozenset()):
-            self.assertIsNone(claude._from_state("claude/projects/P/.claude/settings.json", projects, team=True))
-            self.assertIsNotNone(claude._from_state("claude/projects/P/.claude/settings.json", projects))
+        with unittest.mock.patch.object(claude, "_tracked", return_value=frozenset({"internal/x.md"})):
+            self.assertIsNotNone(claude._from_state("claude/projects/P/.claude/settings.json", projects, team=True))
+            self.assertIsNone(claude._from_state("claude/projects/P/internal/x.md", projects, team=True))
 
     def test_merge(self):
         base = b"# notes\n- a\n"
@@ -297,6 +302,42 @@ class Claude(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(mem, "notes.md.dc-remote")))
             self.assertEqual(core.read(os.path.join(mem, "blob.txt")), b"\0b")
             self.assertTrue(os.path.exists(os.path.join(mem, "blob.txt.dc-remote")))
+        finally:
+            core.use(saved)
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_team_pull_agent_files(self):
+        # a member's agent code and private docs, signed with the team key, reach the others
+        # without a PC signature and stay out of git; unsigned ones never do
+        import tempfile
+        tmp = tempfile.mkdtemp()
+        saved = core.INSTANCE
+        try:
+            inst = core.Instance("t", base=os.path.join(tmp, "team"))
+            root = os.path.join(tmp, "proj")
+            subprocess.run(["git", "init", "-q", root], check=True)
+            p = core.Project(root, "P", "t/p")
+            stored = {"claude/projects/P/.claude/settings.json": b"{}",
+                      "claude/projects/P/internal/plan.md": b"# plan",
+                      "claude/projects/P/CLAUDE.md": b"# rules"}
+            core.use(inst)
+            for rel, data in stored.items():
+                core.write(os.path.join(inst.state, *rel.split("/")), data)
+            core.write(os.path.join(inst.state, "claude", "projects", "P", ".claude", "hooks", "x.sh"), b"evil")
+            signed = lambda rel, key: not rel.endswith("x.sh")
+            with unittest.mock.patch.object(core, "home", return_value=tmp), \
+                    unittest.mock.patch.object(core, "ensure_state"), \
+                    unittest.mock.patch.object(claude, "_key", return_value=b"k"), \
+                    unittest.mock.patch.object(core, "signed", side_effect=signed), \
+                    unittest.mock.patch.object(core, "pc_signed", return_value=False):
+                claude._pull(inst, [p], True)
+            for rel, data in stored.items():
+                self.assertEqual(core.read(os.path.join(root, *rel.split("/")[3:])), data, rel)
+            self.assertFalse(os.path.exists(os.path.join(root, ".claude", "hooks", "x.sh")))
+            exclude = core.read(os.path.join(root, ".git", "info", "exclude")).decode().splitlines()
+            for top in (".claude/", "internal/", "CLAUDE.md"):
+                self.assertIn(top, exclude)
         finally:
             core.use(saved)
             import shutil
