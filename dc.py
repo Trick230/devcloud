@@ -42,6 +42,9 @@
   dc drive ls [--dirs|--files] [REMOTE]  /  get REMOTE [LOCAL_DIR]  /  put LOCAL REMOTE [--include P]
 
   dc claude pull|push [--quiet]   ~/.claude, memory and the projects' agent files
+  dc clone                  clones the registered projects missing here (into each one's recorded path,
+                            else CLAUDE_PROJECTS_DIR, the folder devcloud lives in, or ~/Projects),
+                            with their .env and agent files; dc setup does it too
   dc trust                  sign the state repo's files as they are (after reading them)
   dc vouched REPO SHA       exit 0 when a PC (its signing key) vouched for that commit (web-boot.sh)
   dc account [save NAME | use NAME | next]
@@ -118,6 +121,20 @@ def prep(specs: list[str]) -> None:
         say(f"prep {repo}: {'ok' if rc == 0 else f'failed ({rc})'}")
 
 
+def clone() -> list:
+    """Clones the registered projects missing here, each with its .env (agent files come with one
+    claude.pull at the end)."""
+    core.ensure_state()
+    core.ensure_key()
+    cloned = core.clone_missing()
+    for p in cloned:
+        try:
+            secrets.pull(p)
+        except core.Fail as e:
+            say(f"warning: {p.name}: {e}")
+    return cloned
+
+
 def setup(ci: bool, in_web: bool = False, preps: list[str] | None = None) -> int:
     core.setup_tools()
     if in_web:
@@ -156,13 +173,21 @@ def setup(ci: bool, in_web: bool = False, preps: list[str] | None = None) -> int
         core.register(p)
     for f in core.private_files():   # files from before dc restricted them (Windows ACLs)
         core.restrict(f)
+    try:
+        clone()
+    except core.Fail as e:
+        say(f"warning: {e}")
     from devcloud import hooks
-    if os.path.isdir(os.path.join(core.home(), ".claude")):   # Claude Code is used here
-        try:
-            for d in hooks.install(update=False):
-                say(f"Claude Code hooks: {d}")
-        except core.Fail as e:
-            say(f"warning: {e}")
+    os.makedirs(os.path.join(core.home(), ".claude"), exist_ok=True)
+    try:   # agents, theme and settings first, so the hooks are ensured in the pulled settings.json
+        claude.pull()
+    except core.Fail as e:
+        say(f"warning: {e}")
+    try:
+        for d in hooks.install(update=False):
+            say(f"Claude Code hooks: {d}")
+    except core.Fail as e:
+        say(f"warning: {e}")
     return check()
 
 
@@ -405,6 +430,10 @@ def main(argv: list[str]) -> int:
             ap.add_argument("--quiet", action="store_true")
             a = ap.parse_args(rest)
             (claude.pull if a.action == "pull" else claude.push)(a.quiet)
+            return 0
+        if cmd == "clone":
+            if clone():
+                claude.pull()
             return 0
         if cmd == "session":
             ap.add_argument("action", choices=["start", "claim", "beat", "end", "prompt"])

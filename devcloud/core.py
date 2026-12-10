@@ -1348,3 +1348,64 @@ def known_projects() -> list[Project]:
                 res.append(tp)
                 seen.add(tp.name)
     return res
+
+
+def projects_dir() -> str:
+    """Where new project clones go: CLAUDE_PROJECTS_DIR, else the folder devcloud lives in (unless
+    that is the home folder), else ~/Projects: the same rule as the user's launchers."""
+    d = os.environ.get("CLAUDE_PROJECTS_DIR")
+    if not d:
+        d = os.path.dirname(ROOT)
+        if os.path.normcase(os.path.normpath(d)) == os.path.normcase(os.path.normpath(home())):
+            d = os.path.join(home(), "Projects")
+    return os.path.normpath(os.path.abspath(os.path.expanduser(d)))
+
+
+def clone_missing() -> list[Project]:
+    """Clones the registered projects that are not on this machine (into their recorded path when
+    it is free and its parent exists, else projects_dir()/name) and registers them here. A clone
+    of the same repo already at the recorded path or at projects_dir()/name is adopted
+    (registered), not cloned again. Returns the ones cloned."""
+    if EPHEMERAL or INSTANCE.team:
+        return []
+    cloned = []
+
+    def reg(p: Project) -> None:
+        try:
+            register(p)
+        except Fail as ex:
+            say(f"warning: {p.name} not registered: {ex}")
+
+    for name, e in sorted(registry().items()):
+        repo = e.get("repo")
+        if not repo:
+            continue
+        path = e.get("paths", {}).get(OS)
+        default = os.path.join(projects_dir(), name)
+        adopted = False
+        for c in (path, default):
+            if c and os.path.isdir(c):
+                found = project(c)
+                if found and found.repo and found.repo.lower() == repo.lower():
+                    reg(Project(c, name, repo))
+                    adopted = True
+                    break
+        if adopted:
+            continue
+        if path and not os.path.exists(path) and os.path.isdir(os.path.dirname(path)):
+            target = path
+        elif not os.path.isdir(default) or not os.listdir(default):
+            target = default
+        else:
+            say(f"warning: {default} exists and is not {repo}, {name} not cloned")
+            continue
+        say(f"cloning {repo} into {target}")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        r = git("clone", "-q", f"{GH}/{repo}.git", target, check=False)
+        if r.returncode != 0:
+            say(f"warning: could not clone {repo}: {(r.stderr or b'').decode(errors='replace').strip()[-300:]}")
+            continue
+        p = Project(target, name, repo)
+        reg(p)
+        cloned.append(p)
+    return cloned

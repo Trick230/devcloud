@@ -50,7 +50,31 @@ installed outside its own folder.
 
 ## Installation
 
-devcloud works for the owner of its own GitHub copy (your `<you>/devcloud-state`, and the
+**One command on a new machine** installs what is missing, clones devcloud and runs `dc setup`.
+
+Windows (PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/Trick230/devcloud/main/bootstrap.ps1 | iex
+```
+
+Optionally, before it: `$env:DC_DIR = 'D:\Projects'` (the folder for devcloud and the projects;
+default: your home folder).
+
+Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Trick230/devcloud/main/bootstrap.sh | sh
+```
+
+or `sh bootstrap.sh DIR` from a clone (DIR: the folder for devcloud and the projects).
+
+Windows installs git and PowerShell 7 with winget, and Claude Code, when they are missing. Linux
+installs Claude Code when it is missing; git must already be there. Both clone devcloud into
+`DIR/devcloud`, remember the projects folder as `CLAUDE_PROJECTS_DIR` when DIR is not the home
+folder, and run `dc setup`.
+
+Or by hand. devcloud works for the owner of its own GitHub copy (your `<you>/devcloud-state`, and the
 jobs' workflow comes from `<you>/devcloud`). Clone this repository or your fork; on a clone of
 someone else's, `dc setup` offers the fork, points `origin` at it and sets its Actions permissions (a fork
 may still show workflows off on its Actions page: turn them on there).
@@ -65,6 +89,14 @@ key and installs the Claude Code hooks (sync at start and end, team news on each
 settings and hooks are kept, a replaced file keeps a `.bak`). The first machine creates the key. On every other machine, `dc setup` asks for it from one
 that has it: it shows a code, `dc key add CODE` there sends the key sealed to this machine
 and shows a code back, which this machine checks (`dc key join` does it again later). Windows or Linux, x64 or ARM64.
+
+Before it installs the hooks, `dc setup` (and `dc clone`) clones the registered projects missing
+on this machine, each into its recorded path, else `CLAUDE_PROJECTS_DIR`, else the folder devcloud
+lives in (unless that is the home folder), else `~/Projects`. A clone of the same repo already
+there is adopted, not cloned again. It pulls the `.env` of each project it cloned, and the Claude
+setup (agents, settings, memory) before the hooks, so the first Claude Code session starts ready. Still manual: the
+GitHub sign-in, the age key from a machine that has it (`dc key add CODE`), and signing in to
+Claude Code once.
 
 ```console
 $ dc check
@@ -82,6 +114,7 @@ dc secrets push | pull           # the project's .env <-> encrypted state repo
 dc drive push media/             # project files -> Drive, recorded in the manifest
 dc drive pull                    # everything in the manifest, verified by sha256
 dc claude pull | push            # agent configuration and memory (the hooks run these)
+dc clone                         # clones the registered projects missing here, with their .env and agent files
 dc hooks                         # installs or updates the Claude Code hooks
 dc init                          # a project ready for jobs: workflow committed, pushed (asks), .env stored, secret set
 dc run -- ./lls test all         # one job on GitHub Actions

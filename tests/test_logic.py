@@ -1277,5 +1277,90 @@ class Instances(unittest.TestCase):
             core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
 
 
+class CloneMissing(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+
+    def test_projects_dir(self):
+        home = os.path.join(self.tmp, "home")
+        with unittest.mock.patch.object(core, "home", return_value=home):
+            with unittest.mock.patch.dict(os.environ, {"CLAUDE_PROJECTS_DIR": "X"}):
+                self.assertEqual(core.projects_dir(), os.path.abspath("X"))
+            with unittest.mock.patch.dict(os.environ):
+                os.environ.pop("CLAUDE_PROJECTS_DIR", None)
+                with unittest.mock.patch.object(core, "ROOT", os.path.join(self.tmp, "work", "devcloud")):
+                    self.assertEqual(core.projects_dir(), os.path.join(self.tmp, "work"))
+                with unittest.mock.patch.object(core, "ROOT", os.path.join(home, "devcloud")):
+                    self.assertEqual(core.projects_dir(), os.path.join(home, "Projects"))
+
+    def go(self, reg, rc=lambda target: 0, repos=None, ephemeral=False, team=False):
+        """clone_missing() over reg; returns (names cloned, git calls, register mock)."""
+        calls = []
+
+        def git(*a, **k):
+            calls.append(a)
+            return unittest.mock.Mock(returncode=rc(a[-1]), stderr=b"boom")
+        project = lambda path: (core.Project(path, "x", (repos or {}).get(path)) if (repos or {}).get(path) else None)  # noqa: E731
+        inst = unittest.mock.Mock(team="org" if team else None)
+        with unittest.mock.patch.object(core, "registry", return_value=reg), \
+                unittest.mock.patch.object(core, "EPHEMERAL", ephemeral), \
+                unittest.mock.patch.object(core, "INSTANCE", inst), \
+                unittest.mock.patch.object(core, "projects_dir", return_value=os.path.join(self.tmp, "pd")), \
+                unittest.mock.patch.object(core, "project", project), \
+                unittest.mock.patch.object(core, "git", git), \
+                unittest.mock.patch.object(core, "register") as register:
+            res = core.clone_missing()
+        return [p.name for p in res], calls, register
+
+    def test_clone_missing(self):
+        t, os_ = self.tmp, core.OS
+        here, full = os.path.join(t, "here"), os.path.join(t, "pd", "d")
+        os.makedirs(here)
+        os.makedirs(os.path.join(t, "base"))
+        os.makedirs(full)
+        open(os.path.join(full, "f"), "w").close()
+        reg = {
+            "a": {"repo": "o/a", "paths": {os_: here}},                            # there: adopted
+            "b": {"repo": "o/b", "paths": {os_: os.path.join(t, "base", "b")}},    # parent exists
+            "c": {"repo": "o/c", "paths": {}},                                     # projects_dir()/c
+            "d": {"repo": "o/d", "paths": {os_: os.path.join(t, "gone", "d")}},    # target not empty
+            "e": {"paths": {os_: os.path.join(t, "none")}},                        # no repo
+        }
+        names, calls, register = self.go(reg, repos={here: "O/A"})
+        self.assertEqual(names, ["b", "c"])
+        self.assertEqual(calls, [("clone", "-q", f"{core.GH}/o/b.git", os.path.join(t, "base", "b")),
+                                 ("clone", "-q", f"{core.GH}/o/c.git", os.path.join(t, "pd", "c"))])
+        self.assertEqual(register.call_count, 3)   # a adopted, b and c cloned
+
+    def test_clone_fails_continues(self):
+        reg = {"a": {"repo": "o/a", "paths": {}}, "b": {"repo": "o/b", "paths": {}}}
+        names, calls, register = self.go(reg, rc=lambda target: 1 if target.endswith("a") else 0)
+        self.assertEqual((names, len(calls), register.call_count), (["b"], 2, 1))
+
+    def test_guards(self):
+        reg = {"a": {"repo": "o/a", "paths": {}}}
+        for kw in ({"ephemeral": True}, {"team": True}):
+            names, calls, _ = self.go(reg, **kw)
+            self.assertEqual((names, calls), ([], []))
+
+    def test_adopts_default_dir(self):
+        d = os.path.join(self.tmp, "pd", "a")
+        os.makedirs(d)
+        names, calls, register = self.go({"a": {"repo": "o/a", "paths": {}}}, repos={d: "o/a"})
+        self.assertEqual((names, calls, register.call_count), ([], [], 1))
+
+    def test_register_fail_keeps_clone(self):
+        reg = {"a": {"repo": "o/a", "paths": {}}}
+        with unittest.mock.patch.object(core, "registry", return_value=reg), \
+                unittest.mock.patch.object(core, "EPHEMERAL", False), \
+                unittest.mock.patch.object(core, "INSTANCE", unittest.mock.Mock(team=None)), \
+                unittest.mock.patch.object(core, "projects_dir", return_value=os.path.join(self.tmp, "pd")), \
+                unittest.mock.patch.object(core, "git", return_value=unittest.mock.Mock(returncode=0)), \
+                unittest.mock.patch.object(core, "register", side_effect=core.Fail("x")):
+            self.assertEqual([p.name for p in core.clone_missing()], ["a"])
+
+
 if __name__ == "__main__":
     unittest.main()
