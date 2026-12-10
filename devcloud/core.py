@@ -328,7 +328,7 @@ def token_expiry(refresh: bool = False) -> float | None:
 
 def whoami() -> str:
     """This machine's GitHub login (lower case): a team's sessions and hand-offs are per member.
-    Cached in .dc/gh-login (keyed by the token's hash; handoff.py reads it too)."""
+    Cached in .dc/gh-login (keyed by the token's hash; handoff.sh reads it too)."""
     t = gh_token() or os.environ.get("GH_TOKEN", "")
     key = sha(t.encode())[:16] if t else "-"
     cache = os.path.join(DC, "gh-login")

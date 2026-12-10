@@ -49,7 +49,7 @@ def _project() -> core.Project | None:
 
 
 def handoff_name() -> str:
-    """The project's hand-off in its memory (handoff.py): one per member in a team project."""
+    """The project's hand-off in its memory (handoff.sh): one per member in a team project."""
     return f"handoff-{core.whoami()}.md" if core.INSTANCE.team else "handoff.md"
 
 
@@ -234,7 +234,7 @@ def _load(path: str) -> dict | None:
 
 
 def handed_off(root: str) -> str | None:
-    """The session that handed off to the next one (handoff.py: "status: pending <sid> ..." in the
+    """The session that handed off to the next one (handoff.sh: "status: pending <sid> ..." in the
     project's memory): its claim is the session this one replaces, not another one."""
     from devcloud import claude
     path = os.path.join(core.home(), ".claude", "projects", claude.slug(root), "memory", handoff_name())

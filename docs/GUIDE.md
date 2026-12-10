@@ -223,6 +223,6 @@ How a session boots:
    `$TMPDIR/dc-web-setup-<project>.log`). With `--prep`, heavy downloads are pre-built into the
    cached image under `~/dc-prep/<repo>`, exposed to the project as `$DC_PREP`.
 4. After every answer and at the end, `dc claude push` saves the state (a sandbox can stop at any
-   time). A hand-off written by `handoff.py` goes into the project's memory, and the next session
+   time). A hand-off written by `handoff.sh` goes into the project's memory, and the next session
    on the repo, cloud or PC, starts from it.
 

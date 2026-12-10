@@ -1,14 +1,15 @@
 #!/bin/sh
-# After any change here: test it with fake sessions and a stub dc (test_hooks.py, where present).
+# After any change here: test it with fake sessions and a stub dc (test_hooks.sh, where present).
 # devcloud hooks for Claude Code (Linux, Claude Code web, and Windows through Git Bash):
-#   start  dc claude pull, dc session start (web branches, another active session) (+ dc secrets pull in a web sandbox without .env), then handoff.py start (a pending cloud hand-off goes into the context)
-#   stop   handoff.py (the Stop hook), then dc claude push (memory survives a sandbox that dies), dc session beat
+#   start  dc claude pull, dc session start (web branches, another active session) (+ dc secrets pull in a web sandbox without .env), then handoff.sh start (a pending cloud hand-off goes into the context)
+#   stop   handoff.sh (the Stop hook), then dc claude push + dc session beat: waited for in a web sandbox
+#          (memory survives a sandbox that dies), in the background elsewhere (the reply is not held up)
 #   end    dc claude push, dc session end, dc gc --all (the Actions history) in the background
 #   push   dc claude push + dc session beat in the background (the Windows Stop hook: a PC switched off mid-session loses at most one reply)
-#   prompt UserPromptSubmit, team projects only: dc session prompt (the other members' news into the context)
+#   prompt UserPromptSubmit, team projects only: dc session prompt (the other members' news into the context);
+#          on a PC, a repo with no .devcloud.json whose owner is no joined team skips dc altogether
 #   limit  StopFailure: log it; on a rate limit, a desktop notification with the next account (dc account next)
-# dc lives in $DEVCLOUD (default ~/devcloud); the Python is $DC_PY (default python3). The
-# hand-off script ($H) is optional. This file ships as devcloud's hooks/dc-hook.sh: dc setup
+# dc lives in $DEVCLOUD (default ~/devcloud). The hand-off script ($H, POSIX sh) is optional. This file ships as devcloud's hooks/dc-hook.sh: dc setup
 # installs it where there is none, `dc hooks` updates it (the old one kept as .bak).
 # The body is one function: `dc claude pull` below may rewrite this very file, and sh reads a
 # script as it runs it, so the whole body must be parsed before anything executes.
@@ -16,8 +17,7 @@ main() {
 D="${DEVCLOUD:-$HOME/devcloud}"
 DC="$D/dc"
 [ -n "$WINDIR" ] && [ -f "$D/dc.cmd" ] && DC="$D/dc.cmd"
-PY="${DC_PY:-python3}"
-H="$HOME/.claude/tools/handoff.py"
+H="$HOME/.claude/tools/handoff.sh"
 input=$(cat)
 sid=$(printf '%s' "$input" | sed -n 's/.*"session_id" *: *"\([^"]*\)".*/\1/p' | head -1)
 dcsync() { [ -f "$DC" ] && "$DC" claude "$1" --quiet </dev/null >/dev/null 2>&1; }
@@ -61,10 +61,19 @@ link_memory() {
   [ -e "$own" ] && return
   mkdir -p "$proj" "$(dirname "$own")" && ln -s "$proj" "$own"
 }
+# A repo whose state may be a team's (what dc's instance_for can pick on a PC): a .devcloud.json at
+# its root, or an origin owned by an organisation whose team this machine joined. Anything else is
+# personal, where `dc session prompt` has nothing to do.
+team_repo() {
+  [ -f "$1/.devcloud.json" ] && return 0
+  owner=$(git -C "$1" remote get-url origin 2>/dev/null |
+    sed -n -E 's#/$##; s#\.git$##; s#.*[/:]([^/:]+)/[^/]+$#\1#p' | tr 'A-Z' 'a-z')
+  [ -n "$owner" ] && [ -d "$D/.dc/teams/$owner/state" ]
+}
 case "$1" in
   start)
     pulled=0; dcsync_all pull && pulled=1   # session start then reads the state without a second pull
-    # web: the environment's state goes into the context (handoff.py start), so the agent does not probe it
+    # web: the environment's state goes into the context (handoff.sh start), so the agent does not probe it
     if [ -n "$CLAUDE_CODE_REMOTE" ] && [ -f "$DC" ]; then
       link_memory
       chk=$("$DC" check </dev/null 2>&1 | head -12)
@@ -107,16 +116,22 @@ $proj$fix"
     ( session_all claim </dev/null >/dev/null 2>&1 & )
     [ -n "$sess" ] && DC_STATUS="${DC_STATUS:+$DC_STATUS
 }$sess" && export DC_STATUS
-    if [ -f "$H" ]; then printf '%s' "$input" | "$PY" "$H" start
+    if [ -f "$H" ]; then printf '%s' "$input" | sh "$H" start
     elif [ -n "$DC_STATUS" ]; then printf '%s\n' "$DC_STATUS"   # no hand-off script: straight into the context
     fi ;;
-  stop)  r=0; [ -f "$H" ] && { printf '%s' "$input" | "$PY" "$H"; r=$?; }; dcsync_all push; session_all beat >/dev/null; exit $r ;;
+  stop)  r=0; [ -f "$H" ] && { printf '%s' "$input" | sh "$H"; r=$?; }
+         if [ -n "$CLAUDE_CODE_REMOTE" ]; then dcsync_all push; session_all beat >/dev/null
+         else ( { dcsync_all push; session_all beat; } </dev/null >/dev/null 2>&1 & ); fi
+         exit $r ;;
   end)   session_all end >/dev/null; dcsync_all push
          ( [ -f "$DC" ] && "$DC" gc --all </dev/null >/dev/null 2>&1 & ) ;;   # Actions history: dc gc
   prompt)   # a team project: the other members' news. Nothing to do (and no fork) without a team here
     [ -f "$DC" ] && [ -n "$sid" ] || exit 0
     set -- "$D"/.dc/teams/*/state
     [ -d "$1" ] || env | grep -q '^DC_TEAM_KEY_' || exit 0
+    if [ -z "$CLAUDE_CODE_REMOTE" ] && top=$(git rev-parse --show-toplevel 2>/dev/null); then
+      team_repo "$top" || exit 0   # a personal project: no dc start-up on every prompt
+    fi
     session_all prompt ;;   # a web session in a parent folder: each of its repos
   push)  ( { dcsync_all push; session_all beat; } </dev/null >/dev/null 2>&1 & ) ;;   # Windows Stop hook: memory to the state repo after each reply, in the background
   limit)   # StopFailure: log the error (which type a usage limit really is); on a rate limit, a
