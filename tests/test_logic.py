@@ -697,6 +697,14 @@ class Claude(unittest.TestCase):
             self._run(claude._pull, tmp, inst, p)
             self.assertEqual(core.read(local), b"rules")
             self.assertTrue(claude._marked(rel, {"P": p}))   # _exclude wrote the entry
+            other = os.path.join(p.root, "internal", "x.md")   # another synced file stays: no wipe
+            core.write(other, b"x")
+            core.write(os.path.join(core.STATE, "claude", "projects", "P", "internal", "x.md"), b"x")
+            claude._exclude(p.root, "internal/x.md")
+            sync = core.load_sync()
+            sync["claude/projects/P/internal/x.md"] = core.sha(b"x")
+            sync["claude/projects/P/internal/x.md#path"] = claude._norm(other)
+            core.save_sync(sync)
             os.remove(local)
             git, commits, said = self._run(claude._push, tmp, inst, p)
             self.assertTrue(any(a[:1] == ("rm",) and rel in a for a in git))
@@ -788,6 +796,52 @@ class Claude(unittest.TestCase):
             core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_wiped_checkout(self):
+        # git clean -fdx: every agent file of a project gone, the exclude file kept: restored,
+        # nothing unstored; one of two deleted: unstored; the only one deleted: restored
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        try:
+            inst, p, mem = self._personal(tmp)
+            core.use(inst)
+            subprocess.run(["git", "init", "-q", p.root], check=True)
+            files = {"CLAUDE.md": b"rules", "internal/plan.md": b"plan"}
+            sync = {}
+            for n, data in files.items():
+                rel = f"claude/projects/P/{n}"
+                local = os.path.join(p.root, *n.split("/"))
+                core.write(os.path.join(core.STATE, *rel.split("/")), data)
+                sync[rel], sync[rel + "#path"] = core.sha(data), claude._norm(local)
+                claude._exclude(p.root, n)   # a restore wrote these entries
+            core.save_sync(sync)
+            local = lambda n: os.path.join(p.root, *n.split("/"))
+            # wiped: nothing present -> restored by pull, nothing unstored by push
+            git, commits, said = self._run(claude._push, tmp, inst, p)
+            self.assertFalse(any(a[:1] == ("rm",) for a in git))
+            self._run(claude._pull, tmp, inst, p)
+            self.assertEqual(core.read(local("CLAUDE.md")), b"rules")
+            self.assertEqual(core.read(local("internal/plan.md")), b"plan")
+            # one of two deleted: the other is still here, so it is a deletion
+            os.remove(local("internal/plan.md"))
+            git, commits, said = self._run(claude._push, tmp, inst, p)
+            self.assertTrue(any(a[:1] == ("rm",) and "claude/projects/P/internal/plan.md" in a for a in git))
+            # the project's only synced file deleted: taken for a wipe, restored
+            sync = core.load_sync()
+            self.assertNotIn("claude/projects/P/internal/plan.md", sync)
+            core.write(os.path.join(core.STATE, "claude", "projects", "P", "internal", "plan.md"), b"plan")
+            os.remove(local("CLAUDE.md"))
+            sync = {"claude/projects/P/CLAUDE.md": core.sha(b"rules"),
+                    "claude/projects/P/CLAUDE.md#path": claude._norm(local("CLAUDE.md"))}
+            core.save_sync(sync)
+            git, commits, said = self._run(claude._push, tmp, inst, p)
+            self.assertFalse(any(a[:1] == ("rm",) for a in git))
+            self._run(claude._pull, tmp, inst, p)
+            self.assertEqual(core.read(local("CLAUDE.md")), b"rules")
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_deletion_code_and_projects(self):
         # code is never unlinked (state side); a project file only with the project's .git; a code
         # file leaves the state only from a PC
@@ -803,6 +857,12 @@ class Claude(unittest.TestCase):
             for rel, local in (("claude/projects/P/CLAUDE.md", note), ("claude/projects/P/.claude/hooks/h.sh", hook)):
                 core.write(local, b"x")
                 sync[rel], sync[rel + "#path"] = core.sha(b"x"), claude._norm(local)
+            core.save_sync(sync)
+            keep = os.path.join(p.root, "internal", "keep.md")   # present: the others are deletions, no wipe
+            core.write(keep, b"k")
+            sync["claude/projects/P/internal/keep.md"] = core.sha(b"k")
+            sync["claude/projects/P/internal/keep.md#path"] = claude._norm(keep)
+            core.write(os.path.join(core.STATE, "claude", "projects", "P", "internal", "keep.md"), b"k")
             core.save_sync(sync)
             self._run(claude._push, tmp, inst, p)   # no .git in the project; h.sh is code
             self.assertTrue(os.path.exists(note) and os.path.exists(hook))

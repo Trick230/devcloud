@@ -229,7 +229,8 @@ CI runs the tests on Linux and Windows, x64 and ARM64, on every push.
 - `dc claude` propagates deletions only in the personal state, and only with proof: the file
   was in sync at the same local path, its folder is still there, a project's checkout marks it
   in `.git/info/exclude`, the deletion is the file's last state commit, and code is removed
-  from the state only by a PC. More than 5 at once are all skipped. Team states never delete.
+  from the state only by a PC. More than 5 at once are all skipped, and so are all of a project's agent files vanishing at
+  once (e.g. `git clean -fdx`): they come back from the state. Team states never delete.
 - A file changed on two machines leaves the other copy as `<name>.dc-remote`: merge it into
   the file and delete it, and the next push stores your version. Lines that were only added to
   memory (and, in the personal state, to CLAUDE.md) merge by themselves; for any other change,

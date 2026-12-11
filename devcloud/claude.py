@@ -268,16 +268,34 @@ def _base_sha(sync: dict, rel: str, local: str) -> str | None:
     return None if sync.get(rel + "#path", _norm(local)) != _norm(local) else sync.get(rel)
 
 
-def _marked(rel: str, projects: dict[str, core.Project]) -> bool:
+def _wiped(sync: dict, projects: dict[str, core.Project], team: bool = False) -> set[str]:
+    """Projects none of whose synced agent files exist here any more: a wiped checkout
+    (`git clean -fdx` keeps .git/info/exclude, so _marked cannot tell), not deletions. Once per
+    run. The trade-off: a project's only synced file, deleted on purpose, is restored from
+    the state (delete it there by hand); deletions propagate while another file is present."""
+    present: dict[str, bool] = {}
+    for rel in sync:
+        parts = rel.split("/")
+        if (parts[:2] != ["claude", "projects"] or len(parts) < 4 or parts[2] not in projects
+                or rel.endswith(("#path", "#conflict")) or rel + "#path" not in sync):
+            continue
+        local = _from_state(rel, projects, team)
+        present[parts[2]] = present.get(parts[2], False) or bool(local and os.path.exists(local))
+    return {n for n, here in present.items() if not here}
+
+
+def _marked(rel: str, projects: dict[str, core.Project], wiped: set[str] | frozenset = frozenset()) -> bool:
     """False for a project's agent file whose checkout does not list it in .git/info/exclude
-    (what _exclude writes on a restore): a fresh clone, where a missing file is no deletion
-    (`git clean -fdx` keeps the exclude file, so it is not caught). False too for a project
-    with no .git (an unmounted folder looks like that). True for everything else. A
-    file first made here has no entry until a restore writes one: it is then never unstored
-    (the safe side) and a pull restores it if missing."""
+    (what _exclude writes on a restore): a fresh clone, where a missing file is no deletion.
+    False too for a project in wiped (see _wiped), for a project with no .git (an unmounted
+    folder looks like that) and, like all of these, only matters for a file missing here.
+    True for everything else. A file first made here has no entry until a restore writes one:
+    it is then never unstored (the safe side) and a pull restores it if missing."""
     parts = rel.split("/")
     if parts[:2] != ["claude", "projects"] or parts[2] not in projects:
         return True
+    if parts[2] in wiped:
+        return False
     root = projects[parts[2]].root
     if not os.path.exists(os.path.join(root, ".git")):
         return False
@@ -293,14 +311,17 @@ def _marked(rel: str, projects: dict[str, core.Project]) -> bool:
         return False
 
 
-def _gone(sync: dict, rel: str, local: str, projects: dict[str, core.Project]) -> str | None:
+def _gone(sync: dict, rel: str, local: str, projects: dict[str, core.Project],
+          wiped: set[str] | frozenset = frozenset()) -> str | None:
     """_deletion plus the proof it cannot give: a state deletion needs a commit that deleted the
     file (an empty or recreated state repo proves nothing), never of code, and in a project only
-    with its git repo there; a code file is removed from the state only by a PC."""
+    with its git repo there; a code file is removed from the state only by a PC; a file
+    missing from a project in wiped, or not listed in its .git/info/exclude (_marked), is
+    never unstored."""
     stored = os.path.join(core.STATE, *rel.split("/"))
     lh, sh = core.file_sha(local), core.file_sha(stored)
     what = _deletion(sync, rel, local, lh, sh)
-    if what == "unstore" and ((runs_code(rel) and (core.EPHEMERAL or core.CI)) or not _marked(rel, projects)):
+    if what == "unstore" and ((runs_code(rel) and (core.EPHEMERAL or core.CI)) or not _marked(rel, projects, wiped)):
         return None
     if what == "unlink":
         parts = rel.split("/")
@@ -412,6 +433,7 @@ def _push(inst: core.Instance, projects: list[core.Project], quiet: bool, again:
     changed, conflicts = [], []
     todo = pairs(projects, team)
     byname = {p.name: p for p in projects}
+    wiped = _wiped(sync, byname, team)
     if not team:   # a deleted file may not be in pairs (walked dirs): its sync entry still says where it was
         for rel in list(sync):
             if rel.startswith("claude/") and not rel.endswith(("#path", "#conflict")) and rel not in todo:
@@ -419,7 +441,7 @@ def _push(inst: core.Instance, projects: list[core.Project], quiet: bool, again:
                 if local and not os.path.exists(local):
                     todo[rel] = local
     cands = {} if team else {rel: g for rel, local in sorted(todo.items())
-                             if (g := _gone(sync, rel, local, byname))}
+                             if (g := _gone(sync, rel, local, byname, wiped))}
     if len(cands) > MAX_DELETIONS:   # all or nothing: neither deleted nor re-stored, by hand
         skipped, held, cands = [r.removeprefix("claude/") for r in cands], set(cands), {}
     else:
@@ -462,7 +484,7 @@ def _push(inst: core.Instance, projects: list[core.Project], quiet: bool, again:
                 for k in (rel, rel + "#path", rel + "#conflict"):
                     sync.pop(k, None)
             continue
-        base = None if lh is None and not _marked(rel, byname) else _base_sha(sync, rel, local)
+        base = None if lh is None and not _marked(rel, byname, wiped) else _base_sha(sync, rel, local)
         what = core.decide(lh, base, sh)
         if what == "conflict" and resolved(rel, local, sh, sync):
             what = "take_local"
@@ -537,6 +559,7 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
     sync = core.load_sync()
     key = _key()
     base = os.path.join(core.STATE, "claude")
+    wiped = _wiped(sync, projects, team)
     written, conflicts, code, unsigned, not_pc = 0, 0, [], [], []
     got: list[tuple[str, str]] = []
     for rel in sorted("claude/" + r for r in _walk(base, ".") if not SKIP.search(r)):
@@ -550,7 +573,7 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
             continue
         stored = os.path.join(core.STATE, *rel.split("/"))
         lh, sh = core.file_sha(local), core.file_sha(stored)
-        base = None if lh is None and not _marked(rel, projects) else _base_sha(sync, rel, local)
+        base = None if lh is None and not _marked(rel, projects, wiped) else _base_sha(sync, rel, local)
         what = core.decide(lh, base, sh)
         if what == "conflict" and core.EPHEMERAL and rel not in sync:
             what = "take_state"   # a fresh sandbox's own defaults (settings.json) give way to the stored setup
