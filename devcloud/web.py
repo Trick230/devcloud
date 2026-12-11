@@ -188,9 +188,9 @@ def env_text() -> str:
     core.vouch_self()
     signer = core.signer_pub()
     if not signer:
-        say(f"warning: no PC signing key here, so no {core.SIGNER_ENV}: web sessions will not "
-            "take code from the state repo nor update devcloud (`dc setup` makes the key, "
-            "`dc key join` brings it from your other PC)")
+        core.say(f"warning: no PC signing key here, so no {core.SIGNER_ENV}: web sessions will not "
+                 "take code from the state repo nor update devcloud (`dc setup` makes the key, "
+                 "`dc key join` brings it from your other PC)")
     setup = " ".join(["~/devcloud/dc setup --web", *(f"--prep {shlex.quote(p)}" for p in preps())])
     # the secret line alone: the key file's comment lines would not fit a one-line variable
     key = next((s.strip() for s in core.read(core.KEY).decode().splitlines()

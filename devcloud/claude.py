@@ -48,7 +48,7 @@ PROJECT_FILES = ["CLAUDE.md", "CLAUDE.local.md"]
 PROJECT_DIRS = [".claude", ".agents", "internal"]
 TEAM_PROJECT_FILES = ["CLAUDE.md"]
 SKIP = re.compile(r"(^|/)(__pycache__|node_modules)(/|$)|\.pyc$|(^|/)settings\.local\.json$"
-                  r"|\.dc-remote$|(^|/)\.credentials\.json$")
+                  r"|\.dc-remote(-2)?$|(^|/)\.credentials\.json$")
 
 
 def slug(path: str) -> str:
@@ -162,7 +162,8 @@ def _from_state(rel: str, projects: dict[str, core.Project], team: bool = False)
 
 def resolved(rel: str, local: str, sh: str | None, sync: dict) -> bool:
     """A conflict merged by hand: the .dc-remote copy pull wrote for this stored version is gone."""
-    return sync.get(rel + "#conflict") == sh and not os.path.exists(local + ".dc-remote")
+    return (sync.get(rel + "#conflict") == sh and not os.path.exists(local + ".dc-remote")
+            and not os.path.exists(local + ".dc-remote-2"))
 
 
 def _key() -> bytes | None:
@@ -211,6 +212,33 @@ def merge(base: bytes | None, local: bytes, remote: bytes) -> bytes | None:
 def _base(rel: str) -> str:
     """A team instance's copy of what this machine last synced of rel (the merge base)."""
     return os.path.join(core.INSTANCE.dir, "base", *rel.split("/"))
+
+
+WEB_SIDE = ".dc-remote-web"   # <rel>.dc-remote-web in the state: a web sandbox's copy of a file it could not merge
+
+
+def _web_side(rel: str, projects: dict[str, core.Project], sync: dict, key: bytes | None) -> None:
+    """A PC's pull of a sandbox's side copy: written next to the local file as <name>.dc-remote
+    to read (never applied: a sandbox's code stays unapplied), once per stored version; sync's
+    <side>#conflict says which one, so push can drop it from the state when that is deleted."""
+    local = _from_state(rel[:-len(WEB_SIDE)], projects)
+    stored = os.path.join(core.STATE, *rel.split("/"))
+    sh = core.file_sha(stored)
+    if not (key and core.signed(rel, key)):
+        return
+    mark = sync.get(rel + "#conflict")
+    if not (local and os.path.isfile(local)):   # nothing here to put it next to: say so, once per version
+        if mark != "seen:" + str(sh):
+            sync[rel + "#conflict"] = "seen:" + str(sh)
+            say(f"a web sandbox's conflict copy is waiting in the state at {rel} (no local file for it "
+                "here: unknown or unmounted project?); read it with git in the state repo")
+        return
+    if mark == sh or (os.path.exists(local + ".dc-remote") and mark is None):
+        return
+    core.write(local + ".dc-remote", core.read(stored))
+    sync[rel + "#conflict"] = sh
+    say(f"conflict from a web sandbox: its copy of {local} is in {local}.dc-remote (read it, merge "
+        "what you need, delete the .dc-remote)")
 
 
 def _mergeable(team: bool, rel: str) -> bool:
@@ -397,6 +425,18 @@ def _push(inst: core.Instance, projects: list[core.Project], quiet: bool, again:
     else:
         skipped, held = [], set()
     removed = []
+    if not team and not core.EPHEMERAL:   # a sandbox's side copy whose .dc-remote was dealt with: gone
+        for k in [k for k in sync if k.endswith(WEB_SIDE + "#conflict") and k.startswith("claude/")]:
+            side = k[:-len("#conflict")]
+            base = _from_state(side[:-len(WEB_SIDE)], byname)
+            if str(sync[k]).startswith("seen:"):   # only announced, never put next to a file
+                continue
+            if base and not os.path.exists(base + ".dc-remote"):
+                if core.file_sha(os.path.join(core.STATE, *side.split("/"))) == sync[k]:
+                    core.git("rm", "-q", "-f", "--ignore-unmatch", "--", side, f"{core.SIGS}/{side}.sig",
+                             f"{core.SIGS}/{side}.pcsig", cwd=core.STATE)
+                    removed.append(side)
+                del sync[k]
     for rel, local in sorted(todo.items()):
         stored = os.path.join(core.STATE, *rel.split("/"))
         lh, sh = core.file_sha(local), core.file_sha(stored)
@@ -442,6 +482,13 @@ def _push(inst: core.Instance, projects: list[core.Project], quiet: bool, again:
             _synced(team, rel, core.read(local))
         elif what == "conflict":
             conflicts.append(rel)
+            if core.EPHEMERAL and not team and key:   # the sandbox dies with this copy: keep it in the state
+                side = rel + WEB_SIDE
+                core.write(os.path.join(core.STATE, *side.split("/")), core.read(local))
+                changed.append(side)
+                sig = core.sign(side, key)
+                if sig:
+                    changed.append(sig)
         if key and what in ("take_local", "same") and lh:
             sig = core.sign(rel, key)        # this machine's own copy: vouched for
             if sig:
@@ -494,6 +541,10 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
     got: list[tuple[str, str]] = []
     for rel in sorted("claude/" + r for r in _walk(base, ".") if not SKIP.search(r)):
         rel = rel.replace("claude/./", "claude/")
+        if rel.endswith(WEB_SIDE):   # not a file to sync: a sandbox's copy to read
+            if not (team or core.EPHEMERAL):
+                _web_side(rel, projects, sync, key)
+            continue
         local = _from_state(rel, projects, team)
         if not local:
             continue
@@ -535,9 +586,13 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
             _record(sync, rel, sh, local)
             _synced(team, rel, core.read(stored))
         elif what == "conflict":
-            core.write(local + ".dc-remote", core.read(stored))
+            target = local + ".dc-remote"
+            if sync.get(rel + WEB_SIDE + "#conflict") and os.path.exists(target) \
+                    and not str(sync[rel + WEB_SIDE + "#conflict"]).startswith("seen:"):
+                target += "-2"   # that one holds a web sandbox's copy still to be read
+            core.write(target, core.read(stored))
             sync[rel + "#conflict"] = sh
-            say(f"conflict: kept {local}, the stored copy is in {local}.dc-remote")
+            say(f"conflict: kept {local}, the stored copy is in {target}")
             conflicts += 1
             got.append((local, "conflict"))
     core.save_sync(sync)

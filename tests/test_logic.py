@@ -143,6 +143,111 @@ class TokenExpiry(unittest.TestCase):
             self.assertIsNone(core.token_expiry(refresh=True))
 
 
+class WebTokenExpiry(unittest.TestCase):
+    def test_store_and_warn(self):
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        try:
+            teams, local = os.path.join(tmp, "teams"), os.path.join(tmp, "local")
+            web, st = os.path.join(tmp, "web"), os.path.join(tmp, "st")
+            for path, tok in ((web, b"github_pat_WEBSECRET"), (st, b"github_pat_STATESECRET"),
+                              (os.path.join(teams, "acme", "state-token"), b"github_pat_TEAMSECRET")):
+                core.write(path, tok + b"\n")
+            soon = time.time() + 2.5 * 86400
+            asked = []
+            def ask(t):
+                asked.append(t)
+                return 0.0 if "STATE" in t else soon   # the state token never expires
+            commits = []
+            personal = os.path.join(tmp, "personal")
+            os.makedirs(personal)
+            with unittest.mock.patch.object(core, "TEAMS", teams), unittest.mock.patch.object(core, "LOCAL", local), \
+                    unittest.mock.patch.object(core, "WEB_TOKEN", web), unittest.mock.patch.object(core, "STATE_TOKEN", st), \
+                    unittest.mock.patch.object(core, "EPHEMERAL", False), unittest.mock.patch.object(core, "ask_expiry", ask), \
+                    unittest.mock.patch.object(core, "ensure_state"), unittest.mock.patch.object(core, "use"), \
+                    unittest.mock.patch.object(core.PERSONAL, "state", personal), \
+                    unittest.mock.patch.object(core, "STATE", personal), \
+                    unittest.mock.patch.object(core, "mac_key", side_effect=core.Fail("no key")), \
+                    unittest.mock.patch.object(core, "commit_state", lambda m, paths: commits.append(paths)):
+                core.web_token_expiry()
+                text = core.read(os.path.join(personal, "web", "token-expiry")).decode()
+                self.assertEqual(sorted(l.split()[0] for l in text.splitlines()), ["DC_GH_STATE_TOKEN_ACME", "DC_GH_TOKEN"])
+                self.assertNotIn("SECRET", text)   # epochs only
+                self.assertEqual(commits, [["web/token-expiry"]])
+                n = len(asked)
+                core.web_token_expiry()            # within TOKEN_CACHE: GitHub is not asked again
+                self.assertEqual(len(asked), n)
+                os.remove(os.path.join(local, "web-token-expiry-at"))
+                core.web_token_expiry()            # asked again, nothing changed: no new commit
+                self.assertEqual(len(commits), 1)
+                msgs = core.web_token_warnings(time.time())
+                self.assertEqual(len(msgs), 2)
+                self.assertIn("DC_GH_TOKEN expires in 2 day(s): on the PC run `dc token web`", msgs[1])
+                self.assertIn("`dc web-env --copy`", msgs[0] + msgs[1])
+                with unittest.mock.patch.object(core, "EPHEMERAL", True):   # a sandbox never asks
+                    os.remove(os.path.join(local, "web-token-expiry-at"))
+                    core.web_token_expiry()
+                    self.assertEqual(len(asked), 2 * n)
+                self.assertEqual(core.web_token_warnings(soon + 86400 * 20), core.web_token_warnings(soon + 86400 * 20))
+                self.assertTrue(any("has expired" in m for m in core.web_token_warnings(soon + 86400)))
+                core.write(os.path.join(personal, "web", "token-expiry"), b"BAD NAME 1\nDC_GH_TOKEN x\nDC_GH_TOKEN %d\n" % (time.time() + 99 * 86400))
+                self.assertEqual(core.web_token_warnings(time.time()), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class WebTokenExpiryMerge(unittest.TestCase):
+    def test_merge_other_pc(self):
+        # two PCs: this one updates only its own variables, keeps the other's lines, the later
+        # epoch wins, nothing is written when nothing changed
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        try:
+            local, web = os.path.join(tmp, "local"), os.path.join(tmp, "web")
+            personal = os.path.join(tmp, "personal")
+            core.write(web, b"github_pat_X\n")
+            core.write(os.path.join(personal, "web", "token-expiry"), b"DC_GH_OTHER 5000\nDC_GH_TOKEN 9000\nDC_GH_STATE_TOKEN 100\n")
+            commits = []
+            with unittest.mock.patch.object(core, "TEAMS", os.path.join(tmp, "none")), unittest.mock.patch.object(core, "LOCAL", local), \
+                    unittest.mock.patch.object(core, "WEB_TOKEN", web), unittest.mock.patch.object(core, "STATE_TOKEN", os.path.join(tmp, "nostate")), \
+                    unittest.mock.patch.object(core, "EPHEMERAL", False), unittest.mock.patch.object(core, "ensure_state"), \
+                    unittest.mock.patch.object(core, "use"), unittest.mock.patch.object(core.PERSONAL, "state", personal), \
+                    unittest.mock.patch.object(core, "STATE", personal), \
+                    unittest.mock.patch.object(core, "mac_key", side_effect=core.Fail("no key")), \
+                    unittest.mock.patch.object(core, "commit_state", lambda m, paths: commits.append(paths)):
+                with unittest.mock.patch.object(core, "ask_expiry", return_value=4000.0):   # older than the file's
+                    core.web_token_expiry()
+                self.assertEqual(commits, [])
+                self.assertIn(b"DC_GH_TOKEN 9000", core.read(os.path.join(personal, "web", "token-expiry")))
+                os.remove(os.path.join(local, "web-token-expiry-at"))
+                with unittest.mock.patch.object(core, "ask_expiry", return_value=12000.0):   # renewed here
+                    core.web_token_expiry()
+                self.assertEqual(len(commits), 1)
+                text = core.read(os.path.join(personal, "web", "token-expiry")).decode()
+                self.assertEqual(text, "DC_GH_OTHER 5000\nDC_GH_STATE_TOKEN 100\nDC_GH_TOKEN 12000\n")
+                os.remove(os.path.join(local, "web-token-expiry-at"))
+                with unittest.mock.patch.object(core, "ask_expiry", return_value=None):   # offline: nothing stamped
+                    core.web_token_expiry()
+                self.assertFalse(os.path.exists(os.path.join(local, "web-token-expiry-at")))
+                core.write(os.path.join(personal, "web", "token-expiry"), b"DC_GH_TOKEN nan\nDC_GH_OTHER inf\nDC_GH_X -inf\n")
+                self.assertEqual(core.web_token_warnings(1.0), [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_ask_expiry_401(self):
+        import urllib.error
+        def raises(exc):
+            def f(*a, **k):
+                raise exc
+            return f
+        with unittest.mock.patch.object(core.urllib.request, "urlopen", raises(urllib.error.HTTPError("u", 401, "x", {}, None))):
+            self.assertAlmostEqual(core.ask_expiry("t"), time.time(), delta=5)   # expired now, not offline
+        with unittest.mock.patch.object(core.urllib.request, "urlopen", raises(urllib.error.HTTPError("u", 502, "x", {}, None))):
+            self.assertIsNone(core.ask_expiry("t"))
+        with unittest.mock.patch.object(core.urllib.request, "urlopen", raises(urllib.error.URLError("down"))):
+            self.assertIsNone(core.ask_expiry("t"))
+
+
 class StateToken(unittest.TestCase):
     def test_state_token(self):
         env = {"DC_GH_TOKEN": "proj", "DC_GH_STATE_TOKEN": "state"}
@@ -595,6 +700,90 @@ class Claude(unittest.TestCase):
             os.remove(local)
             git, commits, said = self._run(claude._push, tmp, inst, p)
             self.assertTrue(any(a[:1] == ("rm",) and rel in a for a in git))
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_sandbox_conflict_side_file(self):
+        # a sandbox's unmergeable copy is kept in the state; a PC reads it as .dc-remote (never
+        # applied), and drops it from the state once that is deleted; deletion code ignores it
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        try:
+            inst, p, mem = self._personal(tmp)
+            core.use(inst)
+            rel = "claude/memory/P/n.md"
+            side = rel + claude.WEB_SIDE
+            stored = os.path.join(core.STATE, *rel.split("/"))
+            sidef = os.path.join(core.STATE, *side.split("/"))
+            core.write(os.path.join(mem, "n.md"), b"mine")
+            core.write(stored, b"theirs")
+            core.save_sync({rel: core.sha(b"base"), rel + "#path": claude._norm(os.path.join(mem, "n.md"))})
+            with unittest.mock.patch.object(core, "EPHEMERAL", True):
+                git, commits, said = self._run(claude._push, tmp, inst, p)
+                self._run(claude._pull, tmp, inst, p)   # a sandbox does not take side files
+            self.assertEqual(core.read(sidef), b"mine")
+            self.assertIn(side, commits[0][0])
+            self.assertEqual(core.read(os.path.join(mem, "n.md")), b"mine")
+            self.assertFalse(os.path.exists(os.path.join(mem, "n.md" + claude.WEB_SIDE)))
+            if os.path.exists(os.path.join(mem, "n.md.dc-remote")):   # the sandbox's own pull wrote this one
+                os.remove(os.path.join(mem, "n.md.dc-remote"))
+            # the PC: its own copy equals the stored one; the sandbox's goes next to it, unapplied
+            core.write(os.path.join(mem, "n.md"), b"theirs")
+            core.save_sync({rel: core.sha(b"theirs"), rel + "#path": claude._norm(os.path.join(mem, "n.md"))})
+            git, commits, said = self._run(claude._pull, tmp, inst, p)
+            self.assertEqual(core.read(os.path.join(mem, "n.md.dc-remote")), b"mine")
+            self.assertEqual(core.read(os.path.join(mem, "n.md")), b"theirs")
+            self.assertFalse(os.path.exists(os.path.join(mem, "n.md" + claude.WEB_SIDE)))
+            self.assertTrue(any("web sandbox" in m for m in said))
+            git, commits, said = self._run(claude._pull, tmp, inst, p)   # once per stored version
+            self.assertFalse(any("web sandbox" in m for m in said))
+            git, commits, said = self._run(claude._push, tmp, inst, p)   # not resolved yet: kept
+            self.assertFalse(any(a[:1] == ("rm",) for a in git))
+            self.assertTrue(os.path.exists(sidef))
+            os.remove(os.path.join(mem, "n.md.dc-remote"))               # resolved by hand
+            git, commits, said = self._run(claude._push, tmp, inst, p)
+            self.assertTrue(any(a[:1] == ("rm",) and side in a for a in git))
+            self.assertNotIn(side + "#conflict", core.load_sync())
+            self.assertFalse(any("deleted" in m for m in said))
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_side_file_notices(self):
+        # a normal conflict does not overwrite a .dc-remote holding a sandbox's copy; a side copy
+        # with no local file is announced once per stored version
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        try:
+            inst, p, mem = self._personal(tmp)
+            core.use(inst)
+            rel = "claude/memory/P/n.md"
+            side = rel + claude.WEB_SIDE
+            core.write(os.path.join(core.STATE, *rel.split("/")), b"theirs")
+            core.write(os.path.join(core.STATE, *side.split("/")), b"sandbox")
+            core.write(os.path.join(mem, "n.md"), b"mine")
+            core.write(os.path.join(mem, "n.md.dc-remote"), b"sandbox")
+            core.save_sync({rel: core.sha(b"base"), side + "#conflict": core.sha(b"sandbox")})
+            git, commits, said = self._run(claude._pull, tmp, inst, p)
+            self.assertEqual(core.read(os.path.join(mem, "n.md.dc-remote")), b"sandbox")
+            self.assertEqual(core.read(os.path.join(mem, "n.md.dc-remote-2")), b"theirs")
+            self.assertTrue(any("dc-remote-2" in m for m in said))
+            self.assertTrue(claude.SKIP.search(rel + ".dc-remote-2"))
+            self.assertFalse(claude.SKIP.search(side))
+            # no local file for the side copy: said once
+            os.remove(os.path.join(mem, "n.md")); os.remove(os.path.join(mem, "n.md.dc-remote"))
+            os.remove(os.path.join(mem, "n.md.dc-remote-2"))
+            os.remove(os.path.join(core.STATE, *rel.split("/")))   # nothing else to restore either
+            core.save_sync({})
+            git, commits, said = self._run(claude._pull, tmp, inst, p)
+            self.assertEqual(len([m for m in said if "conflict copy is waiting" in m]), 1)
+            git, commits, said = self._run(claude._pull, tmp, inst, p)
+            self.assertEqual([m for m in said if "conflict copy is waiting" in m], [])
+            git, commits, said = self._run(claude._push, tmp, inst, p)   # announced is not shown: kept
+            self.assertFalse(any(a[:1] == ("rm",) for a in git))
         finally:
             core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
             shutil.rmtree(tmp, ignore_errors=True)

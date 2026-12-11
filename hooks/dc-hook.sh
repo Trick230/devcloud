@@ -46,10 +46,10 @@ session_all() {
   [ -f "$DC" ] && [ -n "$sid" ] || return 0
   a=$1; shift
   if [ -z "$CLAUDE_CODE_REMOTE" ] || git rev-parse --show-toplevel >/dev/null 2>&1; then
-    git rev-parse --show-toplevel >/dev/null 2>&1 && "$DC" session "$a" "$sid" "$@" </dev/null 2>/dev/null
+    git rev-parse --show-toplevel >/dev/null 2>&1 && { "$DC" session "$a" "$sid" "$@" </dev/null 2>>"${SESS_ERR:-/dev/null}" || sess_fail; }
     return 0
   fi
-  for p in $(projects); do (cd "$p" && "$DC" session "$a" "$sid" "$@" </dev/null 2>/dev/null); done
+  for p in $(projects); do (cd "$p" && { "$DC" session "$a" "$sid" "$@" </dev/null 2>>"${SESS_ERR:-/dev/null}" || sess_fail; }); done
 }
 # dcsync in every project (each brings or stores its .claude/, CLAUDE.md and memory)
 dcsync_all() {
@@ -61,6 +61,26 @@ dcsync_all() {
   fi
   [ $ok -eq 0 ] && rm -f "$ERR"
   return $ok
+}
+sess_fail() { [ -n "$SESS_ERR" ] && echo 1 >"$SESS_ERR.rc"; }   # only start looks at it
+# Web: a failed push is tried once more after a few seconds; a second failure is told to the user
+# (a Stop/SessionEnd hook's JSON: systemMessage), because a sandbox's unpushed memory dies with it.
+web_push() {
+  dcsync_all push && return 0
+  sleep "${DC_RETRY_WAIT:-5}"
+  dcsync_all push
+}
+# push_note HANDOFF_JSON: the hook's stdout. The failure note goes into the hand-off's JSON when it
+# prints one (its systemMessage text, else a new key), else it is the JSON.
+push_note() {
+  m="devcloud: memory push failed: $(tail -n 1 "$ERR" 2>/dev/null | tr -d '"\\' | tr '\t\r' '  ' | cut -c1-300); this sandbox's changes are not stored yet"
+  k='"systemMessage": "'
+  case "$1" in
+    "") printf '{"systemMessage": "%s"}\n' "$m" ;;
+    *"$k"*) printf '%s%s%s | %s\n' "${1%%"$k"*}" "$k" "$m" "${1#*"$k"}" ;;
+    "{"*) printf '{"systemMessage": "%s", %s\n' "$m" "${1#"{"}" ;;
+    *) printf '%s\n' "$1" ;;
+  esac
 }
 # A parent working directory keeps Claude's memory under its own slug: point it at the only
 # project's memory, so the memory dc syncs is the one Claude reads and writes.
@@ -85,6 +105,7 @@ team_repo() {
 }
 case "$1" in
   start)
+    warn=""
     prev=""; [ -f "$ERR" ] && prev=$(printf '%s: %s' "$(head -n 1 "$ERR")" "$(tail -n 1 "$ERR" | cut -c1-300)")
     pulled=0; dcsync_all pull && pulled=1   # session start then reads the state without a second pull
     # this start's own failure, else the one an earlier push left (a good pull removes the file)
@@ -104,7 +125,11 @@ case "$1" in
       for p in $(projects); do
         n=$(basename "$p")
         # a web sandbox starts without the project's .env (the setup script runs before the clone)
-        [ -f "$p/.env" ] || (cd "$p" && "$DC" secrets pull </dev/null >/dev/null 2>&1)
+        if ! [ -f "$p/.env" ]; then
+          e=$(cd "$p" && "$DC" secrets pull </dev/null 2>&1 >/dev/null) ||
+            warn="$warn
+devcloud: dc secrets pull failed in $n ($(printf '%s' "$e" | tail -n 1 | cut -c1-200)): the project's .env is missing; fix the cause, then run dc secrets pull there"
+        fi
         envf=no; [ -f "$p/.env" ] && envf=yes
         line="project $n at $p: .env $envf"
         [ "$p" = "$PWD" ] || line="$line; the working directory is $PWD, so read $p/CLAUDE.md first and run the project's commands from $p"
@@ -128,21 +153,37 @@ $proj$fix"
     fi
     # web work into the PC's branch, and a warning when another session is active on the project
     src=$(printf '%s' "$input" | sed -n 's/.*"source" *: *"\([^"]*\)".*/\1/p' | head -1)
-    sess=$([ $pulled = 1 ] && export DC_STATE_PULLED=1; session_all start --source "${src:-startup}")
+    SESS_ERR="${TMPDIR:-/tmp}/dc-session-err.$$"; rm -f "$SESS_ERR" "$SESS_ERR.rc"
+    sess=$([ $pulled = 1 ] && export DC_STATE_PULLED=1; export SESS_ERR; session_all start --source "${src:-startup}")
+    [ -f "$SESS_ERR.rc" ] && warn="$warn
+devcloud: dc session start failed ($(tail -n 1 "$SESS_ERR" 2>/dev/null | cut -c1-200)): the session check did not run"
+    rm -f "$SESS_ERR" "$SESS_ERR.rc"; unset SESS_ERR
     ( session_all claim </dev/null >/dev/null 2>&1 & )
     [ -n "$sess" ] && DC_STATUS="${DC_STATUS:+$DC_STATUS
 }$sess" && export DC_STATUS
+    # what web-boot.sh could not fix before this hook took over (one line each, with the fix)
+    BS="$HOME/.claude/dc-boot-status"
+    if [ -f "$BS" ]; then prev_boot=$(cat "$BS"); rm -f "$BS"; [ -n "$prev_boot" ] && warn="$warn
+$prev_boot"; fi
     # into DC_STATUS, not stdout: handoff.sh start puts it in its JSON (stdout must stay valid JSON)
-    [ -n "$prev" ] && DC_STATUS="${DC_STATUS:+$DC_STATUS
-}devcloud: last sync failed ($prev); full text in ~/.claude/dc-sync-error" && export DC_STATUS
+    [ -n "$prev" ] && warn="$warn
+devcloud: last sync failed ($prev); full text in ~/.claude/dc-sync-error"
+    [ -n "$warn" ] && DC_STATUS="${DC_STATUS:+$DC_STATUS
+}${warn#?}" && export DC_STATUS
     if [ -f "$H" ]; then printf '%s' "$input" | sh "$H" start
     elif [ -n "$DC_STATUS" ]; then printf '%s\n' "$DC_STATUS"   # no hand-off script: straight into the context
     fi ;;
-  stop)  r=0; [ -f "$H" ] && { printf '%s' "$input" | sh "$H"; r=$?; }
-         if [ -n "$CLAUDE_CODE_REMOTE" ]; then dcsync_all push; session_all beat >/dev/null
-         else ( { dcsync_all push; session_all beat; } </dev/null >/dev/null 2>&1 & ); fi
+  stop)  r=0; ho=""; [ -f "$H" ] && { ho=$(printf '%s' "$input" | sh "$H"); r=$?; }
+         if [ -n "$CLAUDE_CODE_REMOTE" ]; then
+           if web_push; then [ -n "$ho" ] && printf '%s\n' "$ho"; else push_note "$ho"; fi
+           session_all beat >/dev/null
+         else
+           [ -n "$ho" ] && printf '%s\n' "$ho"
+           ( { dcsync_all push; session_all beat; } </dev/null >/dev/null 2>&1 & )
+         fi
          exit $r ;;
-  end)   session_all end >/dev/null; dcsync_all push
+  end)   session_all end >/dev/null
+         if [ -n "$CLAUDE_CODE_REMOTE" ]; then web_push || push_note ""; else dcsync_all push; fi
          ( [ -f "$DC" ] && "$DC" gc --all </dev/null >/dev/null 2>&1 & ) ;;   # Actions history: dc gc
   prompt)   # a team project: the other members' news. Nothing to do (and no fork) without a team here
     [ -f "$DC" ] && [ -n "$sid" ] || exit 0

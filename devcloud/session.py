@@ -462,6 +462,7 @@ def start(sid: str, source: str = "startup") -> list[str]:
 
     msgs = [] if os.environ.get("CLAUDE_CODE_REMOTE") or source != "startup" else \
         branches(p.root, trusted, lambda b: mine(p.root, b))
+    msgs += core.web_token_warnings(time.time())
     e = fresh()
     if e:   # the branch news above must still reach the agent
         return msgs + [f"dc session: no session check ({e})"]
@@ -533,6 +534,10 @@ def claim(sid: str) -> None:
         core.ensure_state()
         _claim(p, sid)
     core.token_expiry(refresh=True)
+    try:
+        core.web_token_expiry()   # a PC only; a failure must not cost the claim
+    except (core.Fail, OSError) as e:
+        core.say(f"web token expiry not stored ({e})")
 
 
 def beat(sid: str) -> None:

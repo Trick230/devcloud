@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import io
 import json
+import math
 import os
 import platform
 import re
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from functools import lru_cache
@@ -316,18 +318,124 @@ def token_expiry(refresh: bool = False) -> float | None:
     except (OSError, ValueError):
         if not refresh:
             return None
+    exp = ask_expiry(t)
+    if exp is None:
+        return None
+    write(cache, f"{key} {exp:.0f} {time.time():.0f}\n".encode())
+    return exp or None
+
+
+def ask_expiry(t: str) -> float | None:
+    """Expiry (epoch) of the GitHub token t as GitHub says it: 0 when it never expires, None
+    when GitHub could not be asked; a 401 (revoked or expired) counts as expired now."""
     req = urllib.request.Request("https://api.github.com/rate_limit", headers={
         "Authorization": f"Bearer {t}", "User-Agent": "devcloud"})
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
             h = r.headers.get("github-authentication-token-expiration")
+    except urllib.error.HTTPError as e:
+        return time.time() if e.code == 401 else None
     except OSError:
         return None
-    exp = 0.0
     if h:   # "2027-02-24 12:00:00 UTC" (or +0000)
-        exp = float(calendar.timegm(time.strptime(h[:19], "%Y-%m-%d %H:%M:%S")))
-    write(cache, f"{key} {exp:.0f} {time.time():.0f}\n".encode())
-    return exp or None
+        return float(calendar.timegm(time.strptime(h[:19], "%Y-%m-%d %H:%M:%S")))
+    return 0.0
+
+
+WEB_EXPIRY = "web/token-expiry"   # in the personal state: "<variable> <epoch>" per web token (never a token)
+
+
+def web_token_expiry() -> None:
+    """On a PC, at most once per TOKEN_CACHE: asks GitHub when the web tokens kept here expire
+    (the environments' variables hold the same ones) and stores the epochs in the personal
+    state, where a web session reads them: its own proxy token says nothing about them."""
+    if EPHEMERAL:
+        return
+    stamp = os.path.join(LOCAL, "web-token-expiry-at")
+    try:
+        if time.time() - float(read(stamp)) < TOKEN_CACHE:
+            return
+    except (OSError, ValueError):
+        pass
+    paths = {"DC_GH_TOKEN": WEB_TOKEN, "DC_GH_STATE_TOKEN": STATE_TOKEN}
+    for team in sorted(os.listdir(TEAMS)) if os.path.isdir(TEAMS) else []:
+        inst = Instance(team)
+        paths[inst.token_env] = os.path.join(inst.dir, "state-token")
+    mine = {}
+    for name, path in sorted(paths.items()):
+        try:
+            t = read(path).decode().strip()
+        except OSError:
+            continue
+        exp = ask_expiry(t) if t else 0.0
+        if exp is None:
+            return   # offline: asked again next time
+        mine[name] = float(round(exp))   # whole seconds, as stored
+    saved = INSTANCE
+    try:
+        use(PERSONAL)
+        ensure_state()
+        path = os.path.join(STATE, *WEB_EXPIRY.split("/"))
+        try:
+            old = read(path)
+        except OSError:
+            old = b""
+        # another PC may hold other tokens, or a renewed one: only this PC's variables are updated,
+        # and the later epoch wins (a token that never expires, 0, wins over any)
+        merged = _expiry_lines(old)
+        for name, exp in mine.items():
+            if not exp:
+                merged.pop(name, None)
+            elif name not in merged or exp > merged[name]:
+                merged[name] = exp
+        data = "".join(f"{n} {e:.0f}\n" for n, e in sorted(merged.items())).encode()
+        if merged != _expiry_lines(old):
+            write(path, data)
+            sigs = []
+            try:
+                sig = sign(WEB_EXPIRY, mac_key())
+                sigs = [sig] if sig else []
+            except Fail:
+                pass
+            commit_state("web token expiry", [WEB_EXPIRY, *sigs])
+        write(stamp, f"{time.time():.0f}\n".encode())
+    finally:
+        use(saved)
+
+
+def _expiry_lines(data: bytes) -> dict[str, float]:
+    """{variable: epoch} of a web/token-expiry file (anything malformed or non-finite skipped)."""
+    out = {}
+    for line in data.decode(errors="replace").splitlines():
+        name, _, exp = line.partition(" ")
+        try:
+            v = float(exp)
+        except ValueError:
+            continue
+        if re.fullmatch(r"DC_GH_[A-Z0-9_]+", name) and math.isfinite(v) and v > 0:
+            out[name] = v
+    return out
+
+
+def web_token_warnings(now: float) -> list[str]:
+    """One line per web token that expires within TOKEN_WARN (or has), from the personal
+    state's copy of the epochs (a PC and a web session both read it)."""
+    try:
+        text = read(os.path.join(PERSONAL.state, *WEB_EXPIRY.split("/"))).decode()
+    except (OSError, UnicodeDecodeError):
+        return []
+    msgs = []
+    for name, exp in _expiry_lines(text.encode()).items():
+        left = exp - now
+        if left > TOKEN_WARN:
+            continue
+        days = int(left // 86400)
+        fix = ("`dc token web`" if name == "DC_GH_TOKEN" else "`dc token state`" if name == "DC_GH_STATE_TOKEN"
+               else "`dc team token`")
+        state = "has expired" if days < 0 else f"expires in {days} day(s)"
+        msgs.append(f"{name} {state}: on the PC run {fix}, then paste it into this environment's "
+                    "variables (`dc web-env --copy`)")
+    return msgs
 
 
 def whoami() -> str:
