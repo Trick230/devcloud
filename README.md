@@ -136,7 +136,10 @@ Every command group, accounts, and the Claude Code web environment setup:
 2. **Hooks:** Claude Code session hooks pull the state at start, push it after every answer,
    and tell the PC's agent about a web session's new `claude/*` work, which you read and
    merge (never merged by itself). In a team project they also
-   pull before each message and pass the other members' news to the agent.
+   pull before each message and pass the other members' news to the agent. A failed sync is
+   kept in `~/.claude/dc-sync-error` and shown at the next session start. In a web session, a
+   failed push at Stop is retried once, then shown; startup failures reach Claude's context
+   with their fix.
 3. **Jobs:** `dc init` adds a workflow that calls devcloud's reusable `run.yml`; `dc run`
    dispatches it on the pushed commit, with the project's secrets in one Actions secret.
 4. **GPU:** a job spec (`JOB.json`) names the script and its inputs; `dc gpu` tries Modal, then
@@ -152,8 +155,9 @@ Every command group, accounts, and the Claude Code web environment setup:
 - The GitHub token should be fine-grained and limited to the needed repos: `dc setup` offers one
   after the browser sign-in, and `dc token` makes a new one through a pre-filled GitHub page
   (`dc token web` and `dc token state` for the web sessions' ones). `dc check` shows its
-  expiry, and sessions warn from 14 days before it (not in web sessions, where the sandbox's
-  own short-lived token answers). Web sessions get two narrower tokens: one for the projects
+  expiry, and sessions warn from 14 days before it. A web session cannot ask GitHub about its
+  own short-lived token, so it warns from the web tokens' expiry dates that a PC keeps in the
+  state. Web sessions get two narrower tokens: one for the projects
   and devcloud (Contents read, Actions and Secrets read/write) and one for the state repo only.
 - Code is vouched for: a web session fast-forwards devcloud only to commits a PC signed (with
   its own signing key, `.dc/pc-signer`, which never goes to a web session; the environment
@@ -222,10 +226,20 @@ CI runs the tests on Linux and Windows, x64 and ARM64, on every push.
 
 - A GitHub Actions job runs at most 6 hours; longer work goes to a web session (`dc brief`).
 - Colab has no API: the last GPU fallback is manual.
-- `dc claude` does not propagate deletions; a file changed on two machines leaves the other
-  copy as `<name>.dc-remote`: merge it into the file and delete it, and the next push stores
-  your version. In a team project, lines that two members only added to a memory file are
-  merged by themselves; for any other change, the agent is asked to merge the copy.
+- `dc claude` propagates deletions only in the personal state, and only with proof: the file
+  was in sync at the same local path, its folder is still there, a project's checkout marks it
+  in `.git/info/exclude`, the deletion is the file's last state commit, and code is removed
+  from the state only by a PC. More than 5 at once are all skipped. Team states never delete.
+- A file changed on two machines leaves the other copy as `<name>.dc-remote`: merge it into
+  the file and delete it, and the next push stores your version. Lines that were only added to
+  memory (and, in the personal state, to CLAUDE.md) merge by themselves; for any other change,
+  the agent is asked to merge the copy. A moved or recloned project gets its agent files back
+  from the state.
+- A web sandbox's conflict copy is kept in the state as `<name>.dc-remote-web`; a PC shows it
+  as `<name>.dc-remote` and never applies it.
+- If a state repo rebase stops on a conflict, the state is reset to the remote, the local
+  version is kept in a `refs/dc-backup/<timestamp>` ref, and the next `dc claude push` stores
+  the lost files again.
 - A Claude Code web session reaches only the repos it was started with, and its GitHub proxy
   refuses Actions secret writes: run `dc secrets gh` on a PC.
 
