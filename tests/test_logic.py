@@ -368,6 +368,13 @@ class Drive(unittest.TestCase):
 
 
 class Claude(unittest.TestCase):
+    def setUp(self):
+        # run as a PC even on CI runners (where core.EPHEMERAL is set); sandbox cases patch it back
+        for name in ("EPHEMERAL", "CI"):
+            p = unittest.mock.patch.object(core, name, False)
+            p.start()
+            self.addCleanup(p.stop)
+
     def test_slug(self):
         if os.name == "nt":
             self.assertEqual(claude.slug(r"D:\Non\LosslessSync"), "D--Non-LosslessSync")
