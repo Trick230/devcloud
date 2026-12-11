@@ -652,17 +652,19 @@ class Hooks(unittest.TestCase):
         from devcloud import hooks
         with tempfile.TemporaryDirectory() as home, unittest.mock.patch.dict(os.environ, {"DC_HOME": home}):
             settings = os.path.join(home, ".claude", "settings.json")
-            core.write(settings, json.dumps({"model": "x", "hooks": {"Stop": [{"hooks": [
+            core.write(settings, json.dumps({"model": "x", "env": {"DEVCLOUD": "/old"}, "hooks": {"Stop": [{"hooks": [
                 {"type": "command", "command": "bash ~/.claude/tools/dc-hook.sh stop"}]}],
                 "SessionStart": [{"hooks": [{"type": "command", "command": "other"}]}]}}).encode())
             done = hooks.install()
-            self.assertEqual(len(done), 2)
+            self.assertEqual(len(done), 3)   # the hook, settings.json, ~/.devcloud-root
             s = json.loads(core.read(settings))
             self.assertEqual(s["model"], "x")
             self.assertEqual(len(s["hooks"]["Stop"]), 1)            # its own dc-hook.sh entry kept
             self.assertEqual(len(s["hooks"]["SessionStart"]), 2)    # the other hook kept
             self.assertIn("dc-hook.sh prompt", json.dumps(s["hooks"]["UserPromptSubmit"]))
-            self.assertEqual(s["env"]["DEVCLOUD"], core.ROOT.replace("\\", "/"))
+            self.assertNotIn("env", s)   # DEVCLOUD (machine-specific) left the synced settings
+            self.assertEqual(core.read(os.path.join(home, ".devcloud-root")).decode().strip(),
+                             core.ROOT.replace("\\", "/"))
             self.assertEqual(core.read(os.path.join(home, ".claude", "tools", "dc-hook.sh")), core.read(hooks.SRC))
             self.assertEqual(hooks.install(), [])
             hook = os.path.join(home, ".claude", "tools", "dc-hook.sh")

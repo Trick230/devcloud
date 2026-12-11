@@ -54,11 +54,11 @@ def install(update: bool = True) -> list[str]:
                                   "timeout": timeout}]})
         added.append(event)
     env = s.setdefault("env", {})
-    here = core.ROOT.replace("\\", "/")
-    default = os.path.normcase(os.path.join(core.home(), "devcloud"))
-    if env.get("DEVCLOUD", here) != here or (os.path.normcase(core.ROOT) != default and "DEVCLOUD" not in env):
-        env["DEVCLOUD"] = here   # where the hook finds dc
-        added.append("DEVCLOUD")
+    if "DEVCLOUD" in env:   # machine-specific, and settings.json is synced: ~/.devcloud-root now
+        del env["DEVCLOUD"]
+        added.append("-DEVCLOUD")
+    if write_root():
+        done.append(root_file())
     if not env:
         del s["env"]
     if added:
@@ -67,3 +67,21 @@ def install(update: bool = True) -> list[str]:
         core.write(p, (json.dumps(s, indent=2) + "\n").encode())
         done.append(f"{p} ({', '.join(added)})")
     return done
+
+
+def root_file() -> str:
+    return os.path.join(core.home(), ".devcloud-root")
+
+
+def write_root() -> bool:
+    """Where the hook (and the user's scripts) find dc on this machine: ~/.devcloud-root, never
+    synced (settings.json is). True when it changed."""
+    here = core.ROOT.replace("\\", "/")
+    try:
+        cur = core.read(root_file()).decode(errors="replace").strip()
+    except OSError:
+        cur = None
+    if cur == here:
+        return False
+    core.write(root_file(), (here + "\n").encode())
+    return True

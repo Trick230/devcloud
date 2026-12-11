@@ -276,6 +276,8 @@ def push(quiet: bool = False) -> None:
 
 
 def pull(quiet: bool = False) -> None:
+    from . import hooks
+    hooks.write_root()   # before a pulled settings.json drops env.DEVCLOUD on a machine that had it
     _each(_pull, quiet)
 
 

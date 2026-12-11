@@ -9,12 +9,12 @@
 #   prompt UserPromptSubmit, team projects only: dc session prompt (the other members' news into the context);
 #          on a PC, a repo with no .devcloud.json whose owner is no joined team skips dc altogether
 #   limit  StopFailure: log it; on a rate limit, a desktop notification with the next account (dc account next)
-# dc lives in $DEVCLOUD (default ~/devcloud). The hand-off script ($H, POSIX sh) is optional. This file ships as devcloud's hooks/dc-hook.sh: dc setup
+# dc lives in $DEVCLOUD, else the path dc setup wrote to ~/.devcloud-root, else ~/devcloud. The hand-off script ($H, POSIX sh) is optional. This file ships as devcloud's hooks/dc-hook.sh: dc setup
 # installs it where there is none, `dc hooks` updates it (the old one kept as .bak).
 # The body is one function: `dc claude pull` below may rewrite this very file, and sh reads a
 # script as it runs it, so the whole body must be parsed before anything executes.
 main() {
-D="${DEVCLOUD:-$HOME/devcloud}"
+D="${DEVCLOUD:-$(head -n 1 "$HOME/.devcloud-root" 2>/dev/null | tr -d '\r')}"; D="${D:-$HOME/devcloud}"; [ -e "$D/dc" ] || D="$HOME/devcloud"
 DC="$D/dc"
 [ -n "$WINDIR" ] && [ -f "$D/dc.cmd" ] && DC="$D/dc.cmd"
 H="$HOME/.claude/tools/handoff.sh"
