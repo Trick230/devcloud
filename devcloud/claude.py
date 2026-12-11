@@ -16,7 +16,9 @@ merged three-way against what this machine last synced (.dc/sync.json): a side t
 change takes the other; a file changed on both sides keeps the local copy and writes the
 stored one next to it as <name>.dc-remote (on an ephemeral machine, a file it never synced
 takes the stored copy). Merge what you need from the .dc-remote copy into the file, delete the
-.dc-remote copy, and the next push stores your version. Deleted files are not propagated.
+.dc-remote copy, and the next push stores your version. In the personal state a deletion
+propagates (not when more than 5 at once) when the file was in sync at its recorded place (sync.json
+<rel>#path) and its folder is still there; in a team's state deleted files are not propagated.
 Files that run code (settings.json, tools, hooks) are applied only when a machine holding the
 age key stored them (state signed.json): a GitHub token alone cannot plant a hook.
 
@@ -212,7 +214,93 @@ def _base(rel: str) -> str:
 
 
 def _mergeable(team: bool, rel: str) -> bool:
-    return team and rel.startswith("claude/memory/")
+    """Memory (both kinds of state) and, in the personal one, CLAUDE.md files; never code."""
+    if team:
+        return rel.startswith("claude/memory/")
+    return (rel.startswith("claude/memory/") or rel.endswith("/CLAUDE.md")) and not runs_code(rel)
+
+
+MAX_DELETIONS = 5   # per run, both kinds together
+
+
+def _norm(local: str) -> str:
+    return os.path.normcase(os.path.normpath(local))
+
+
+def _record(sync: dict, rel: str, sha: str | None, local: str) -> None:
+    """Notes what rel was at the last sync and where it lived (rel#path: a project moved on
+    this machine, or a file that vanished from its place, must not read as a deletion)."""
+    sync[rel] = sha
+    sync[rel + "#path"] = _norm(local)
+
+
+def _base_sha(sync: dict, rel: str, local: str) -> str | None:
+    """The hash at the last sync; None when the project now lives elsewhere (its file there
+    is new to this machine). Entries from before #path existed count as the same place."""
+    return None if sync.get(rel + "#path", _norm(local)) != _norm(local) else sync.get(rel)
+
+
+def _marked(rel: str, projects: dict[str, core.Project]) -> bool:
+    """False for a project's agent file whose checkout does not list it in .git/info/exclude
+    (what _exclude writes on a restore): a fresh clone, where a missing file is no deletion
+    (`git clean -fdx` keeps the exclude file, so it is not caught). False too for a project
+    with no .git (an unmounted folder looks like that). True for everything else. A
+    file first made here has no entry until a restore writes one: it is then never unstored
+    (the safe side) and a pull restores it if missing."""
+    parts = rel.split("/")
+    if parts[:2] != ["claude", "projects"] or parts[2] not in projects:
+        return True
+    root = projects[parts[2]].root
+    if not os.path.exists(os.path.join(root, ".git")):
+        return False
+    top = parts[3] + ("/" if len(parts) > 4 else "")
+    r = subprocess.run(["git", "-C", root, "rev-parse", "--git-path", "info/exclude"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        return True
+    try:
+        with open(os.path.join(root, r.stdout.strip())) as f:
+            return top in f.read().splitlines()
+    except OSError:
+        return False
+
+
+def _gone(sync: dict, rel: str, local: str, projects: dict[str, core.Project]) -> str | None:
+    """_deletion plus the proof it cannot give: a state deletion needs a commit that deleted the
+    file (an empty or recreated state repo proves nothing), never of code, and in a project only
+    with its git repo there; a code file is removed from the state only by a PC."""
+    stored = os.path.join(core.STATE, *rel.split("/"))
+    lh, sh = core.file_sha(local), core.file_sha(stored)
+    what = _deletion(sync, rel, local, lh, sh)
+    if what == "unstore" and ((runs_code(rel) and (core.EPHEMERAL or core.CI)) or not _marked(rel, projects)):
+        return None
+    if what == "unlink":
+        parts = rel.split("/")
+        if runs_code(rel):
+            return None
+        if parts[:2] == ["claude", "projects"] and (parts[2] not in projects or not os.path.exists(
+                os.path.join(projects[parts[2]].root, ".git"))):
+            return None
+        # the last commit touching the file must be the one that deleted it (not an old deletion)
+        last = core.out(core.git("log", "-1", "--format=%H", "--", rel, cwd=core.STATE, check=False))
+        dele = core.out(core.git("log", "-1", "--diff-filter=D", "--format=%H", "--", rel,
+                                 cwd=core.STATE, check=False))
+        if not last or last != dele:
+            return None
+    return what
+
+
+def _deletion(sync: dict, rel: str, local: str, lh: str | None, sh: str | None) -> str | None:
+    """"unstore" (deleted here, the state still holds what was synced) or "unlink" (deleted in
+    the state, the local file is what was synced); only at the recorded place with its folder
+    still there, so a moved project or an unmounted drive never deletes anything."""
+    if sync.get(rel + "#path") != _norm(local) or not os.path.isdir(os.path.dirname(local)):
+        return None
+    if lh is None and sh is not None and sync.get(rel) == sh:
+        return "unstore"
+    if sh is None and lh is not None and sync.get(rel) == lh:
+        return "unlink"
+    return None
 
 
 def _synced(team: bool, rel: str, data: bytes) -> None:
@@ -281,22 +369,61 @@ def pull(quiet: bool = False) -> None:
     _each(_pull, quiet)
 
 
-def _push(inst: core.Instance, projects: list[core.Project], quiet: bool) -> None:
+def _push(inst: core.Instance, projects: list[core.Project], quiet: bool, again: bool = False) -> None:
     team = bool(inst.team)
     if team:   # groups() pulled the personal state already
         core.ensure_state()
-    sync = core.load_sync()
     key = _key()
     if key and not team and not os.environ.get("CLAUDE_CODE_REMOTE") and not core.CI:
         try:
             core.vouch_self(key)
         except Exception as e:   # the memory sync below must still happen
             say(f"claude: devcloud not vouched for ({e})")
+    sync = core.load_sync()   # after vouch_self: its commit may have repaired (reset) the state and the sync file
+    before = dict(sync)
     changed, conflicts = [], []
-    for rel, local in sorted(pairs(projects, team).items()):
+    todo = pairs(projects, team)
+    byname = {p.name: p for p in projects}
+    if not team:   # a deleted file may not be in pairs (walked dirs): its sync entry still says where it was
+        for rel in list(sync):
+            if rel.startswith("claude/") and not rel.endswith(("#path", "#conflict")) and rel not in todo:
+                local = _from_state(rel, byname)
+                if local and not os.path.exists(local):
+                    todo[rel] = local
+    cands = {} if team else {rel: g for rel, local in sorted(todo.items())
+                             if (g := _gone(sync, rel, local, byname))}
+    if len(cands) > MAX_DELETIONS:   # all or nothing: neither deleted nor re-stored, by hand
+        skipped, held, cands = [r.removeprefix("claude/") for r in cands], set(cands), {}
+    else:
+        skipped, held = [], set()
+    removed = []
+    for rel, local in sorted(todo.items()):
         stored = os.path.join(core.STATE, *rel.split("/"))
         lh, sh = core.file_sha(local), core.file_sha(stored)
-        what = core.decide(lh, sync.get(rel), sh)
+        if rel in cands or rel in held:
+            if rel in cands:
+                if cands[rel] == "unstore":
+                    core.git("rm", "-q", "-f", "--ignore-unmatch", "--", rel, f"{core.SIGS}/{rel}.sig",
+                             f"{core.SIGS}/{rel}.pcsig", cwd=core.STATE)
+                    for f in (stored, core._sig_file(rel), core._pcsig_file(rel), _base(rel)):
+                        try:
+                            os.remove(f)
+                        except OSError:
+                            pass
+                    say(f"claude push: {rel.removeprefix('claude/')} deleted here, removed from the state")
+                else:
+                    try:
+                        os.remove(local)
+                    except OSError as e:   # keep its sync entries: the next run tries again
+                        say(f"claude push: {rel.removeprefix('claude/')} not removed here ({e})")
+                        continue
+                    say(f"claude push: {rel.removeprefix('claude/')} deleted in the state, removed here")
+                removed.append(rel)
+                for k in (rel, rel + "#path", rel + "#conflict"):
+                    sync.pop(k, None)
+            continue
+        base = None if lh is None and not _marked(rel, byname) else _base_sha(sync, rel, local)
+        what = core.decide(lh, base, sh)
         if what == "conflict" and resolved(rel, local, sh, sync):
             what = "take_local"
         if what == "conflict" and key and core.signed(rel, key):
@@ -307,11 +434,11 @@ def _push(inst: core.Instance, projects: list[core.Project], quiet: bool) -> Non
         if what == "take_local":
             core.write(stored, core.read(local))
             changed.append(rel)
-            sync[rel] = lh
+            _record(sync, rel, lh, local)
             sync.pop(rel + "#conflict", None)
             _synced(team, rel, core.read(local))
         elif what == "same" and lh:
-            sync[rel] = lh
+            _record(sync, rel, lh, local)
             _synced(team, rel, core.read(local))
         elif what == "conflict":
             conflicts.append(rel)
@@ -327,9 +454,26 @@ def _push(inst: core.Instance, projects: list[core.Project], quiet: bool) -> Non
                     say(f"claude push: {rel} not PC-signed ({e}); `dc trust` after fixing it")
                 if sig:
                     changed.append(sig)
-    if changed:
-        core.commit_state(f"claude: {len(changed)} file(s)", changed)
+    if changed or removed:
+        lost = core.commit_state(f"claude: {len(changed)} file(s)"
+                                 + (f", {len(removed)} removed" if removed else ""), changed,
+                                 repair=not again)
+        if lost is not None:   # the state was reset to the remote: take its sync entries back,
+            fresh = core.load_sync()   # so these files are stored again by a second push
+            for rel in lost:
+                if rel.startswith("claude/"):
+                    for k in (rel, rel + "#path"):
+                        src = fresh if k == rel else before   # #path as it was before this run
+                        if k in src:
+                            sync[k] = src[k]
+                        else:
+                            sync.pop(k, None)
+            core.save_sync(sync)
+            return _push(inst, projects, quiet, True)   # once more now: a dying sandbox loses its memory
     core.save_sync(sync)
+    if skipped:
+        say(f"claude push: more than {MAX_DELETIONS} deletions at once, skipped: {', '.join(skipped)}; "
+            "delete by hand")
     for c in conflicts:
         say(f"conflict (changed here and elsewhere; dc claude pull, merge, delete the .dc-remote): {c}")
     if not quiet or changed:
@@ -355,7 +499,8 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
             continue
         stored = os.path.join(core.STATE, *rel.split("/"))
         lh, sh = core.file_sha(local), core.file_sha(stored)
-        what = core.decide(lh, sync.get(rel), sh)
+        base = None if lh is None and not _marked(rel, projects) else _base_sha(sync, rel, local)
+        what = core.decide(lh, base, sh)
         if what == "conflict" and core.EPHEMERAL and rel not in sync:
             what = "take_state"   # a fresh sandbox's own defaults (settings.json) give way to the stored setup
         if what in ("take_state", "conflict") and not (key and core.signed(rel, key)):
@@ -370,7 +515,7 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
             merged = _try_merge(team, rel, local, stored)
             if merged is not None:   # both added lines: the union here, the next push stores it
                 core.write(local, merged)
-                sync[rel] = sh
+                _record(sync, rel, sh, local)
                 _synced(team, rel, core.read(stored))
                 written += 1
                 got.append((local, "merged"))
@@ -381,13 +526,13 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
             if rel.startswith("claude/projects/"):
                 parts = rel.split("/")
                 _exclude(projects[parts[2]].root, "/".join(parts[3:]))
-            sync[rel] = sh
+            _record(sync, rel, sh, local)
             written += 1
             got.append((local, "updated"))
             if runs_code(rel):
                 code.append(rel.removeprefix("claude/"))
         elif what == "same":
-            sync[rel] = sh
+            _record(sync, rel, sh, local)
             _synced(team, rel, core.read(stored))
         elif what == "conflict":
             core.write(local + ".dc-remote", core.read(stored))

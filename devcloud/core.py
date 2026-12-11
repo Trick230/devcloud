@@ -83,6 +83,10 @@ class Fail(Exception):
     pass
 
 
+class StateReset(Fail):
+    """commit_state: the state was reset to the remote, so the change was not stored."""
+
+
 def tty() -> bool:
     """Someone at a terminal to answer a prompt. On Windows a stdin of NUL (a hook, a job, a
     script's < /dev/null) also passes isatty(), and getpass reads the console anyway: the
@@ -709,18 +713,56 @@ def unlock_state(lock: str | None = None) -> None:
             pass
 
 
-def pull_state() -> None:
+BACKUP_REF = ""   # the last refs/dc-backup/... pull_state made (named in the Fail of a refused repair)
+
+
+def pull_state() -> set[str] | None:
     """Rebase this machine's state commits onto the remote. On a conflict the local version wins
     (-X theirs, in a rebase: the commit being replayed): the state's files are rewritten whole
-    and claude push has already merged them; a rebase that still fails is aborted, so the repo
-    is never left half-way."""
-    r = git("pull", "-q", "--rebase", "-X", "theirs", cwd=STATE, check=False)
+    and claude push has already merged them. A rebase that stopped on a conflict anyway is
+    repaired: the local state is backed up (refs/dc-backup/..., a stash) and reset to the
+    remote, and the files of the commits lost are re-stored by the next claude push. Returns
+    those files (None when the pull worked). Any other failure (network, auth) only aborts and
+    raises Fail: nothing is thrown away because a remote could not be reached."""
+    global BACKUP_REF
+    r = git("pull", "-q", "--rebase", "--autostash", "-X", "theirs", cwd=STATE, check=False)
     if r.returncode == 0:
-        return
-    if any(os.path.isdir(os.path.join(STATE, ".git", d)) for d in ("rebase-merge", "rebase-apply")):
+        return None
+    stopped = any(os.path.isdir(os.path.join(STATE, ".git", d)) for d in ("rebase-merge", "rebase-apply"))
+    if stopped:
         git("rebase", "--abort", cwd=STATE, check=False)
+    full = ((r.stdout or b"") + (r.stderr or b"")).decode(errors="replace")
     err = (r.stderr or b"").decode(errors="replace").strip()[-600:]
-    raise Fail(f"git pull --rebase failed in {STATE}: {err}")
+    if not (stopped or "CONFLICT" in full or "would be overwritten" in full):
+        raise Fail(f"git pull --rebase failed in {STATE}: {err}")
+    if git("rev-parse", "-q", "--verify", "@{u}", cwd=STATE, check=False).returncode != 0:
+        raise Fail(f"git pull --rebase failed in {STATE} (no upstream): {err}")
+    if git("fetch", "-q", cwd=STATE, check=False).returncode != 0:   # before anything is touched
+        raise Fail(f"git pull --rebase failed in {STATE} and fetch too: {err}")
+    ts = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    if git("status", "--porcelain", cwd=STATE, check=False).stdout.strip():
+        git("stash", "push", "--include-untracked", "-m", f"dc backup {ts}", cwd=STATE, check=False)
+    git("update-ref", f"refs/dc-backup/{ts}", "HEAD", cwd=STATE, check=False)
+    BACKUP_REF = f"refs/dc-backup/{ts}"
+    lost = {f for f in out(git("log", "--name-only", "--format=", "@{u}..HEAD", cwd=STATE,
+                                check=False)).splitlines() if f}
+    reset = git("reset", "-q", "--hard", "@{u}", cwd=STATE, check=False)
+    if reset.returncode != 0:
+        raise Fail(f"git pull --rebase failed in {STATE}, reset too: "
+                   f"{(reset.stderr or b'').decode(errors='replace').strip()[-300:]}")
+    sync = load_sync()
+    for rel in [f for f in lost if f in sync]:
+        # the stored file is now the remote's: as the base, the local copy reads as a change
+        # to store (take_local), not as a conflict
+        sha_ = file_sha(os.path.join(STATE, *rel.split("/")))
+        if sha_ is None:
+            sync.pop(rel, None)
+        else:
+            sync[rel] = sha_
+    save_sync(sync)
+    say(f"state repo could not be rebased: reset to the remote, the old state is in "
+        f"{BACKUP_REF} (and a stash) in {STATE}")
+    return lost
 
 
 def ensure_state() -> None:
@@ -753,8 +795,12 @@ def ensure_state() -> None:
         commit_state("init", ["README.md"])
 
 
-def commit_state(msg: str, paths: list[str]) -> None:
-    git("add", "--", *paths, cwd=STATE)
+def commit_state(msg: str, paths: list[str], repair: bool = False) -> set[str] | None:
+    """Commits and pushes paths. When pull_state has to reset the state to the remote, nothing
+    is pushed: with repair (claude push, which stores its files again) the files of the commits
+    lost are returned, otherwise it is a Fail (the caller's change is gone from the state)."""
+    if paths:   # none when only removals are staged (git rm)
+        git("add", "--", *paths, cwd=STATE)
     upstream = git("rev-parse", "-q", "--verify", "@{u}", cwd=STATE, check=False).returncode == 0
     if git("diff", "--cached", "--quiet", cwd=STATE, check=False).returncode == 0:
         # nothing new, but commits an earlier failed push left behind still go out
@@ -768,7 +814,14 @@ def commit_state(msg: str, paths: list[str]) -> None:
     if upstream:
         # another machine may push in between (two sessions, a hook): pull again and retry
         for attempt in range(3):
-            pull_state()
+            lost = pull_state()
+            if lost is not None:
+                # repaired: the commit being pushed is gone (backed up); claude push stores the
+                # files again, their sync entries having been reset by pull_state
+                if repair:
+                    return lost
+                raise StateReset(f"the state repo was reset to the remote and '{msg}' is not stored "
+                           f"(the old state is in {BACKUP_REF}); run the command again")
             r = git("push", "-q", cwd=STATE, check=attempt == 2)
             if r.returncode == 0:
                 break
@@ -901,7 +954,11 @@ def rotate_key() -> list[str]:
     new_mac = mac_key(KEY)
     sigs = [s for s in (sign(f, new_mac) for f in vouched) if s]
     inv = [d for d in ("invites", "devices") if os.path.isdir(os.path.join(STATE, d))]
-    commit_state("age key rotated", ["recipients.txt", *rels, *sigs, *revouch(old_mac, new_mac), *inv])
+    try:
+        commit_state("age key rotated", ["recipients.txt", *rels, *sigs, *revouch(old_mac, new_mac), *inv])
+    except StateReset:   # the state is back on the old key's files: so is the key
+        os.replace(old, KEY)
+        raise
     os.remove(old)
     return rels
 

@@ -20,7 +20,15 @@ DC="$D/dc"
 H="$HOME/.claude/tools/handoff.sh"
 input=$(cat)
 sid=$(printf '%s' "$input" | sed -n 's/.*"session_id" *: *"\([^"]*\)".*/\1/p' | head -1)
-dcsync() { [ -f "$DC" ] && "$DC" claude "$1" --quiet </dev/null >/dev/null 2>&1; }
+# A failing dc leaves its last lines in ~/.claude/dc-sync-error (the start action reports it); dcsync_all removes
+# it only when every call succeeded.
+ERR="$HOME/.claude/dc-sync-error"
+dcsync() {
+  [ -f "$DC" ] || return 1
+  o=$("$DC" claude "$1" --quiet </dev/null 2>&1); rc=$?
+  [ $rc -eq 0 ] || { printf '%s %s\n' "$(date -u +%FT%TZ)" "$1"; printf '%s\n' "$o" | tail -n 20; } >"$ERR" 2>/dev/null
+  return $rc
+}
 # The projects of this session: the working directory when it is a git repo; else (a web
 # session with several repos starts in their parent, /home/user) every clone in it except
 # devcloud's own state repo.
@@ -45,9 +53,14 @@ session_all() {
 }
 # dcsync in every project (each brings or stores its .claude/, CLAUDE.md and memory)
 dcsync_all() {
-  if [ -z "$CLAUDE_CODE_REMOTE" ] || git rev-parse --show-toplevel >/dev/null 2>&1; then dcsync "$1"; return; fi
-  dcsync "$1"
-  for p in $(projects); do (cd "$p" && dcsync "$1"); done
+  ok=0
+  if [ -z "$CLAUDE_CODE_REMOTE" ] || git rev-parse --show-toplevel >/dev/null 2>&1; then dcsync "$1" || ok=1
+  else
+    dcsync "$1" || ok=1
+    for p in $(projects); do (cd "$p" && dcsync "$1") || ok=1; done
+  fi
+  [ $ok -eq 0 ] && rm -f "$ERR"
+  return $ok
 }
 # A parent working directory keeps Claude's memory under its own slug: point it at the only
 # project's memory, so the memory dc syncs is the one Claude reads and writes.
@@ -72,7 +85,10 @@ team_repo() {
 }
 case "$1" in
   start)
+    prev=""; [ -f "$ERR" ] && prev=$(printf '%s: %s' "$(head -n 1 "$ERR")" "$(tail -n 1 "$ERR" | cut -c1-300)")
     pulled=0; dcsync_all pull && pulled=1   # session start then reads the state without a second pull
+    # this start's own failure, else the one an earlier push left (a good pull removes the file)
+    [ -f "$ERR" ] && prev=$(printf '%s: %s' "$(head -n 1 "$ERR")" "$(tail -n 1 "$ERR" | cut -c1-300)")
     # web: the environment's state goes into the context (handoff.sh start), so the agent does not probe it
     if [ -n "$CLAUDE_CODE_REMOTE" ] && [ -f "$DC" ]; then
       link_memory
@@ -116,6 +132,9 @@ $proj$fix"
     ( session_all claim </dev/null >/dev/null 2>&1 & )
     [ -n "$sess" ] && DC_STATUS="${DC_STATUS:+$DC_STATUS
 }$sess" && export DC_STATUS
+    # into DC_STATUS, not stdout: handoff.sh start puts it in its JSON (stdout must stay valid JSON)
+    [ -n "$prev" ] && DC_STATUS="${DC_STATUS:+$DC_STATUS
+}devcloud: last sync failed ($prev); full text in ~/.claude/dc-sync-error" && export DC_STATUS
     if [ -f "$H" ]; then printf '%s' "$input" | sh "$H" start
     elif [ -n "$DC_STATUS" ]; then printf '%s\n' "$DC_STATUS"   # no hand-off script: straight into the context
     fi ;;

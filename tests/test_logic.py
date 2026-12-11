@@ -34,6 +34,80 @@ class CommitState(unittest.TestCase):
             core.commit_state("m", ["f"])
         self.assertEqual([c for c in calls if c in ("pull", "push")], ["pull", "push", "pull", "push"])
 
+    def test_repaired_pull_stops_the_push(self):
+        # the commit being pushed is gone after a repair: nothing is pushed, the lost files come back
+        calls = []
+        class R:
+            def __init__(self, rc, out=b""):
+                self.returncode, self.stdout = rc, out
+        def git(*a, **k):
+            calls.append(a[0])
+            return R(0 if a[0] == "rev-parse" else 1)
+        with unittest.mock.patch.object(core, "git", git), \
+                unittest.mock.patch.object(core, "pull_state", lambda: {"claude/x"}):
+            self.assertEqual(core.commit_state("m", ["f"], repair=True), {"claude/x"})
+            self.assertNotIn("push", calls)
+            with self.assertRaises(core.Fail):   # anyone else must not think it was stored
+                core.commit_state("m", ["f"])
+        self.assertNotIn("push", calls)
+
+    def test_pull_state_no_repair_without_conflict(self):
+        # a network or auth failure only raises: nothing is stashed, backed up or reset, even
+        # though a later fetch might work
+        calls = []
+        class R:
+            def __init__(self, rc, err=b""):
+                self.returncode, self.stdout, self.stderr = rc, b"", err
+        def git(*a, **k):
+            calls.append(a[0])
+            return R(1, b"fatal: unable to access 'https://x/': Could not resolve host") if a[0] == "pull" else R(0)
+        with unittest.mock.patch.object(core, "git", git):
+            with self.assertRaises(core.Fail):
+                core.pull_state()
+        self.assertEqual(calls, ["pull"])
+
+    def test_pull_state_repair(self):
+        # a local commit that cannot be rebased (the remote deleted the file it changed) is backed
+        # up, the state reset to the remote, and the sync entries of its files point at the remote's
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@t", "GIT_CONFIG_GLOBAL": os.devnull}
+        def g(cwd, *a):
+            return subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, env=dict(os.environ, **env))
+        try:
+            origin, a, b = (os.path.join(tmp, n) for n in ("origin.git", "a", "b"))
+            g(tmp, "init", "-q", "--bare", "-b", "main", origin)
+            g(tmp, "clone", "-q", origin, a)
+            for name, text in (("gone.md", b"1\n"), ("both.md", b"1\n")):
+                core.write(os.path.join(a, name), text)
+            g(a, "add", "."); g(a, "commit", "-qm", "init"); g(a, "push", "-q", "-u", "origin", "HEAD:main")
+            g(tmp, "clone", "-q", origin, b)
+            os.remove(os.path.join(b, "gone.md"))
+            core.write(os.path.join(b, "both.md"), b"remote\n")
+            g(b, "add", "-A"); g(b, "commit", "-qm", "remote"); g(b, "push", "-q")
+            core.write(os.path.join(a, "gone.md"), b"local\n")
+            core.write(os.path.join(a, "both.md"), b"local\n")
+            g(a, "commit", "-qam", "local")
+            core.write(os.path.join(a, "dirty.txt"), b"untracked")   # a dirty tree is stashed too
+            core.STATE, core.SYNC = a, os.path.join(tmp, "sync.json")
+            core.save_sync({"gone.md": "old", "both.md": "old", "other": "keep"})
+            with unittest.mock.patch.dict(os.environ, env), unittest.mock.patch.object(core, "say") as say:
+                lost = core.pull_state()
+            self.assertEqual(lost, {"gone.md", "both.md"})
+            self.assertEqual(g(a, "rev-parse", "HEAD").stdout, g(a, "rev-parse", "origin/main").stdout)
+            self.assertTrue(g(a, "for-each-ref", "refs/dc-backup/").stdout.strip())
+            self.assertTrue(g(a, "stash", "list").stdout.strip())
+            sync = core.load_sync()
+            self.assertNotIn("gone.md", sync)
+            self.assertEqual(sync["both.md"], core.sha(b"remote\n"))
+            self.assertEqual(sync["other"], "keep")
+            self.assertIn("dc-backup", say.call_args[0][0])
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 class OwnFork(unittest.TestCase):
     def test_fork(self):
@@ -323,6 +397,343 @@ class Claude(unittest.TestCase):
         finally:
             core.use(saved)
             import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def _personal(self, tmp):
+        """A personal instance in tmp with project P: (instance, project, memory dir)."""
+        inst = core.Instance(None, base=os.path.join(tmp, "dc"))
+        root = os.path.join(tmp, "proj")
+        os.makedirs(root)
+        mem = os.path.join(tmp, ".claude", "projects", claude.slug(root), "memory")
+        os.makedirs(mem)
+        core.STATE, core.SYNC = os.path.join(tmp, "state"), os.path.join(tmp, "sync.json")
+        os.makedirs(core.STATE)
+        return inst, core.Project(root, "P", None), mem
+
+    def _run(self, fn, tmp, inst, p, deleted=True, lost=(), vouch=None):
+        """claude._push or _pull on the personal instance; (git calls, commit_state calls, say lines).
+        deleted: whether the state's history shows a commit that deleted the file; lost: what
+        successive commit_state calls return (None: the push worked)."""
+        git, commits, said, lost = [], [], [], iter(lost)
+        def fake_git(*a, **k):
+            git.append(a)
+            if a[0] != "log" or not deleted:
+                return subprocess.CompletedProcess(a, 0, b"", b"")
+            # deleted="old": the last commit touching the file is not the deleting one
+            same = deleted != "old" or "--diff-filter=D" not in a
+            return subprocess.CompletedProcess(a, 0, b"abc\n" if same else b"old\n", b"")
+        def commit(m, paths, repair=False):
+            commits.append((paths, repair))
+            return next(lost, None)
+        with unittest.mock.patch.object(core, "home", return_value=tmp), \
+                unittest.mock.patch.object(core, "git", fake_git), \
+                unittest.mock.patch.object(core, "commit_state", commit), \
+                unittest.mock.patch.object(claude, "say", said.append), \
+                unittest.mock.patch.object(claude, "_key", return_value=b"k"), \
+                unittest.mock.patch.object(core, "signed", return_value=True), \
+                unittest.mock.patch.object(core, "sign", return_value=None), \
+                unittest.mock.patch.object(core, "pc_signed", return_value=True), \
+                unittest.mock.patch.object(core, "vouch_self", side_effect=vouch), \
+                unittest.mock.patch.object(core, "CI", False), \
+                unittest.mock.patch.dict(os.environ, {"CLAUDE_CODE_REMOTE": ""}), \
+                unittest.mock.patch.object(core, "ensure_state"), \
+                unittest.mock.patch.object(claude, "_tracked", return_value=frozenset()):
+            fn(inst, [p], True)
+        return git, commits, said
+
+    def test_deletion_propagation(self):
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        try:
+            inst, p, mem = self._personal(tmp)
+            core.use(inst)
+            st = lambda n: os.path.join(core.STATE, "claude", "memory", "P", n)
+            rel = lambda n: f"claude/memory/P/{n}"
+            note = lambda n: os.path.join(mem, n)
+            sync = {}
+            # a: deleted here (walked dirs: not in pairs); b: deleted in the state; c: legacy entry, no #path
+            core.write(st("a.md"), b"a")
+            core.write(note("b.md"), b"b")
+            core.write(note("c.md"), b"c")
+            for n, data in (("a.md", b"a"), ("b.md", b"b")):
+                sync[rel(n)] = core.sha(data)
+                sync[rel(n) + "#path"] = claude._norm(note(n))
+            sync[rel("c.md")] = core.sha(b"c")
+            sync[rel("a.md") + "#conflict"] = "x"
+            core.save_sync(sync)
+            git, commits, said = self._run(claude._push, tmp, inst, p)
+            self.assertFalse(os.path.exists(st("a.md")))
+            self.assertTrue(any(a[:2] == ("rm", "-q") and rel("a.md") in a for a in git))
+            self.assertEqual(commits, [(["claude/memory/P/c.md"], True)])
+            self.assertFalse(os.path.exists(note("b.md")))           # deleted in the state: removed here
+            self.assertTrue(os.path.exists(note("c.md")))             # legacy: never deleted, stored again
+            self.assertEqual(core.read(st("c.md")), b"c")
+            self.assertFalse(os.path.exists(st("b.md")))
+            self.assertEqual(len([s for s in said if "deleted" in s]), 2)
+            sync = core.load_sync()
+            for k in (rel("a.md"), rel("a.md") + "#path", rel("a.md") + "#conflict", rel("b.md"), rel("b.md") + "#path"):
+                self.assertNotIn(k, sync)
+            self.assertEqual(sync[rel("c.md") + "#path"], claude._norm(note("c.md")))
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_deletion_guards(self):
+        # more than 5 at once, an edited file, no deleting commit in the state's history, code,
+        # a project without its git repo and an unmounted folder delete nothing
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        try:
+            inst, p, mem = self._personal(tmp)
+            core.use(inst)
+            stdir = os.path.join(core.STATE, "claude", "memory", "P")
+            rel = lambda n: f"claude/memory/P/{n}"
+            note = lambda n: os.path.join(mem, n)
+            sync = {}
+            for i in range(6):   # state-deleted, all in sync
+                core.write(note(f"n{i}.md"), b"x")
+                sync[rel(f"n{i}.md")] = core.sha(b"x")
+                sync[rel(f"n{i}.md") + "#path"] = claude._norm(note(f"n{i}.md"))
+            core.write(note("edited.md"), b"new")   # edited here, deleted in the state: stored again
+            sync[rel("edited.md")] = core.sha(b"old")
+            sync[rel("edited.md") + "#path"] = claude._norm(note("edited.md"))
+            core.save_sync(sync)
+            git, commits, said = self._run(claude._push, tmp, inst, p)
+            self.assertTrue(all(os.path.exists(note(f"n{i}.md")) for i in range(6)))   # all or nothing
+            self.assertTrue(any("more than 5 deletions" in s and "memory/P/n5.md" in s for s in said))
+            self.assertEqual(core.read(os.path.join(stdir, "edited.md")), b"new")
+            for i in range(6):   # not stored again either
+                self.assertFalse(os.path.exists(os.path.join(stdir, f"n{i}.md")))
+            # exactly 5 go
+            for i in range(5, 6):
+                os.remove(note(f"n{i}.md"))
+            sync = core.load_sync()
+            for k in [k for k in sync if "n5.md" in k]:
+                del sync[k]
+            core.save_sync(sync)
+            self._run(claude._push, tmp, inst, p)
+            self.assertFalse(any(os.path.exists(note(f"n{i}.md")) for i in range(5)))
+            # an empty or recreated state repo: no commit ever deleted them, nothing is unlinked
+            core.write(note("k.md"), b"k")
+            sync = core.load_sync()
+            sync[rel("k.md")], sync[rel("k.md") + "#path"] = core.sha(b"k"), claude._norm(note("k.md"))
+            core.save_sync(sync)
+            self._run(claude._push, tmp, inst, p, deleted=False)
+            self.assertEqual(core.read(note("k.md")), b"k")
+            self.assertEqual(core.read(os.path.join(stdir, "k.md")), b"k")   # stored again instead
+            # the project's memory folder gone (drive not mounted): the stored copies stay
+            shutil.rmtree(mem)
+            core.write(os.path.join(stdir, "keep.md"), b"k")
+            sync = core.load_sync()
+            sync[rel("keep.md")], sync[rel("keep.md") + "#path"] = core.sha(b"k"), claude._norm(note("keep.md"))
+            core.save_sync(sync)
+            git, commits, said = self._run(claude._push, tmp, inst, p)
+            self.assertTrue(os.path.exists(os.path.join(stdir, "keep.md")))
+            self.assertFalse(any(a[:1] == ("rm",) for a in git))
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_deletion_needs_the_last_commit(self):
+        # a deletion from long ago (the file came back since) proves nothing
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        try:
+            inst, p, mem = self._personal(tmp)
+            core.use(inst)
+            rel = "claude/memory/P/n.md"
+            core.write(os.path.join(mem, "n.md"), b"x")
+            core.save_sync({rel: core.sha(b"x"), rel + "#path": claude._norm(os.path.join(mem, "n.md"))})
+            self._run(claude._push, tmp, inst, p, deleted="old")
+            self.assertEqual(core.read(os.path.join(mem, "n.md")), b"x")   # stored again, not unlinked
+            sync = core.load_sync()
+            os.remove(os.path.join(core.STATE, *rel.split("/")))
+            core.save_sync(sync)
+            self._run(claude._push, tmp, inst, p, deleted=True)
+            self.assertFalse(os.path.exists(os.path.join(mem, "n.md")))
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_sync_loaded_after_vouch(self):
+        # vouch_self may commit and repair the state, rewriting the sync file: push must read it after
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        try:
+            inst, p, mem = self._personal(tmp)
+            core.use(inst)
+            core.save_sync({})
+            self._run(claude._push, tmp, inst, p, vouch=lambda key: core.save_sync({"claude/memory/P/z": "v"}))
+            self.assertEqual(core.load_sync().get("claude/memory/P/z"), "v")
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_recloned_project(self):
+        # a fresh clone at the same path (no .git/info/exclude entry): the missing agent files are
+        # restored, never unstored; with the entry (a restore wrote it) a deletion goes through
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        try:
+            inst, p, mem = self._personal(tmp)
+            core.use(inst)
+            subprocess.run(["git", "init", "-q", p.root], check=True)
+            rel = "claude/projects/P/CLAUDE.md"
+            local = os.path.join(p.root, "CLAUDE.md")
+            core.write(os.path.join(core.STATE, *rel.split("/")), b"rules")
+            core.save_sync({rel: core.sha(b"rules"), rel + "#path": claude._norm(local)})
+            git, commits, said = self._run(claude._push, tmp, inst, p)
+            self.assertFalse(any(a[:1] == ("rm",) for a in git))
+            self._run(claude._pull, tmp, inst, p)
+            self.assertEqual(core.read(local), b"rules")
+            self.assertTrue(claude._marked(rel, {"P": p}))   # _exclude wrote the entry
+            os.remove(local)
+            git, commits, said = self._run(claude._push, tmp, inst, p)
+            self.assertTrue(any(a[:1] == ("rm",) and rel in a for a in git))
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_deletion_code_and_projects(self):
+        # code is never unlinked (state side); a project file only with the project's .git; a code
+        # file leaves the state only from a PC
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        try:
+            inst, p, mem = self._personal(tmp)
+            core.use(inst)
+            note = os.path.join(p.root, "CLAUDE.md")
+            hook = os.path.join(p.root, ".claude", "hooks", "h.sh")
+            sync = {}
+            for rel, local in (("claude/projects/P/CLAUDE.md", note), ("claude/projects/P/.claude/hooks/h.sh", hook)):
+                core.write(local, b"x")
+                sync[rel], sync[rel + "#path"] = core.sha(b"x"), claude._norm(local)
+            core.save_sync(sync)
+            self._run(claude._push, tmp, inst, p)   # no .git in the project; h.sh is code
+            self.assertTrue(os.path.exists(note) and os.path.exists(hook))
+            subprocess.run(["git", "init", "-q", p.root], check=True)   # unstore needs a marked checkout
+            with open(os.path.join(p.root, ".git", "info", "exclude"), "a") as f:
+                f.write("CLAUDE.md\n.claude/\n")
+            os.remove(note); os.remove(hook)         # now deleted here, still stored (re-store them first)
+            core.write(os.path.join(core.STATE, "claude", "projects", "P", "CLAUDE.md"), b"x")
+            core.write(os.path.join(core.STATE, "claude", "projects", "P", ".claude", "hooks", "h.sh"), b"x")
+            with unittest.mock.patch.object(core, "EPHEMERAL", True):
+                git, _, _ = self._run(claude._push, tmp, inst, p)
+            rms = [a for a in git if a[:1] == ("rm",)]
+            self.assertEqual(len(rms), 1)                      # the note, not the code (a web sandbox)
+            self.assertIn("claude/projects/P/CLAUDE.md", rms[0])
+            git, _, _ = self._run(claude._push, tmp, inst, p)  # a PC: the code goes too
+            self.assertTrue(any("claude/projects/P/.claude/hooks/h.sh" in a for a in git if a[:1] == ("rm",)))
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_push_after_state_reset(self):
+        # commit_state reports the state was reset: the sync entries (and #path) go back to what
+        # they were, and the push runs once more in the same run (with no repair allowed)
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        try:
+            inst, p, mem = self._personal(tmp)
+            core.use(inst)
+            rel = "claude/memory/P/n.md"
+            core.write(os.path.join(mem, "n.md"), b"mine")
+            core.write(os.path.join(core.STATE, *rel.split("/")), b"remote")
+            core.save_sync({rel: core.sha(b"remote"), rel + "#path": claude._norm(os.path.join(mem, "n.md"))})
+            real_save = core.save_sync
+            def commit_resets(*a, **k):   # what pull_state does to the sync file on disk
+                real_save({rel: core.sha(b"remote")})
+                core.write(os.path.join(core.STATE, *rel.split("/")), b"remote")
+            git, commits, said = [], [], []
+            calls = iter([{rel}, None])
+            def commit(m, paths, repair=False):
+                commits.append((paths, repair))
+                r = next(calls)
+                if r is not None:
+                    commit_resets()
+                return r
+            with unittest.mock.patch.object(core, "home", return_value=tmp), \
+                    unittest.mock.patch.object(core, "git"), \
+                    unittest.mock.patch.object(core, "commit_state", commit), \
+                    unittest.mock.patch.object(claude, "say", said.append), \
+                    unittest.mock.patch.object(claude, "_key", return_value=None), \
+                    unittest.mock.patch.object(core, "ensure_state"), \
+                    unittest.mock.patch.object(claude, "_tracked", return_value=frozenset()):
+                claude._push(inst, [p], True)
+            self.assertEqual(commits, [([rel], True), ([rel], False)])
+            sync = core.load_sync()
+            self.assertEqual(sync[rel], core.sha(b"mine"))
+            self.assertEqual(sync[rel + "#path"], claude._norm(os.path.join(mem, "n.md")))
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_moved_project(self):
+        # the project now lives elsewhere: its stored file is new to this machine (restored when
+        # missing, a conflict when different), and nothing is deleted
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        try:
+            inst, p, mem = self._personal(tmp)
+            core.use(inst)
+            st = lambda n: os.path.join(core.STATE, "claude", "memory", "P", n)
+            rel = lambda n: f"claude/memory/P/{n}"
+            sync = {}
+            for n, data in (("miss.md", b"s"), ("diff.md", b"s")):
+                core.write(st(n), data)
+                sync[rel(n)], sync[rel(n) + "#path"] = core.sha(data), claude._norm(os.path.join("elsewhere", n))
+            core.write(os.path.join(mem, "diff.md"), b"mine")
+            core.save_sync(sync)
+            self._run(claude._pull, tmp, inst, p)
+            self.assertEqual(core.read(os.path.join(mem, "miss.md")), b"s")
+            self.assertEqual(core.read(os.path.join(mem, "diff.md")), b"mine")
+            self.assertTrue(os.path.exists(os.path.join(mem, "diff.md.dc-remote")))
+            sync = core.load_sync()
+            self.assertEqual(sync[rel("miss.md") + "#path"], claude._norm(os.path.join(mem, "miss.md")))
+            # a stored file the old path's entry covers is not deleted by push when the path moved
+            os.remove(os.path.join(mem, "miss.md"))
+            sync[rel("miss.md") + "#path"] = claude._norm(os.path.join("elsewhere", "miss.md"))
+            core.save_sync(sync)
+            git, commits, said = self._run(claude._push, tmp, inst, p)
+            self.assertTrue(os.path.exists(st("miss.md")))
+            self.assertFalse(any(a[:1] == ("rm",) for a in git))
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_personal_union_merge(self):
+        for rel in ("claude/memory/P/n.md", "claude/projects/P/CLAUDE.md", "claude/global/claude/CLAUDE.md"):
+            self.assertTrue(claude._mergeable(False, rel), rel)
+        for rel in ("claude/global/claude/settings.json", "claude/global/claude/tools/x.md",
+                    "claude/projects/P/.claude/agents/a.md", "claude/projects/P/.claude/re/notes.md",
+                    "claude/memory/P/hooks/x.sh", "claude/projects/P/.claude/hooks/CLAUDE.md"):
+            self.assertFalse(claude._mergeable(False, rel), rel)
+        self.assertFalse(claude._mergeable(True, "claude/projects/P/CLAUDE.md"))
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        try:
+            inst, p, mem = self._personal(tmp)
+            core.use(inst)
+            rel = "claude/memory/P/notes.md"
+            core.write(os.path.join(core.STATE, *rel.split("/")), b"- a\n- theirs\n")
+            core.write(os.path.join(mem, "notes.md"), b"- a\n- mine\n")
+            core.write(claude._base(rel), b"- a\n")
+            core.save_sync({rel: core.sha(b"- a\n")})
+            self._run(claude._pull, tmp, inst, p)
+            self.assertEqual(core.read(os.path.join(mem, "notes.md")).count(b"- "), 3)
+            self.assertFalse(os.path.exists(os.path.join(mem, "notes.md.dc-remote")))
+            self.assertEqual(core.read(claude._base(rel)), b"- a\n- theirs\n")
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_team_pull_agent_files(self):
@@ -1005,6 +1416,16 @@ class Instances(unittest.TestCase):
         g("-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "-m", "junk", cwd=st)
         run("me", lambda: (core.use(core.Instance("foreshock-grid")), core.rotate_key()))   # not blocked
         self.assertFalse(os.path.exists(os.path.join(st, "invites", "junk.age")))   # held the old key
+        def reset_rotation():   # the state was reset to the remote: the old key is back with its files
+            core.use(core.Instance("foreshock-grid"))
+            old = core.read(core.KEY)
+            with unittest.mock.patch.object(core, "commit_state", side_effect=core.StateReset("x")):
+                with self.assertRaises(core.StateReset):
+                    core.rotate_key()
+            self.assertEqual(core.read(core.KEY), old)
+            self.assertFalse(os.path.exists(os.path.join(core.INSTANCE.dir, "age-key.old.txt")))
+            core.git("checkout", "--", ".", cwd=core.STATE)
+        run("me", reset_rotation)
         with self.assertRaisesRegex(core.Fail, "not a GitHub token"):
             with unittest.mock.patch.object(sys, "stdin", __import__("io").StringIO("nope")):
                 team.store_token("foreshock-grid")
