@@ -408,14 +408,33 @@ def _each(fn, quiet: bool) -> None:
             core.use(core.PERSONAL)
 
 
+CONFLICTS: list[str] = []   # local paths stuck in conflict during this push/pull run
+
+
+def _note_conflicts() -> None:
+    """~/.claude/dc-sync-conflicts lists them (the session-start hook reads it); gone when there are none."""
+    f = os.path.join(core.home(), ".claude", "dc-sync-conflicts")
+    try:
+        if CONFLICTS:
+            core.write(f, ("\n".join(dict.fromkeys(CONFLICTS)) + "\n").encode())
+        elif os.path.exists(f):
+            os.remove(f)
+    except OSError:
+        pass   # a note must never fail the sync
+
+
 def push(quiet: bool = False) -> None:
+    CONFLICTS.clear()
     _each(_push, quiet)
+    _note_conflicts()
 
 
 def pull(quiet: bool = False) -> None:
     from . import hooks
     hooks.write_root()   # before a pulled settings.json drops env.DEVCLOUD on a machine that had it
+    CONFLICTS.clear()
     _each(_pull, quiet)
+    _note_conflicts()
 
 
 def _push(inst: core.Instance, projects: list[core.Project], quiet: bool, again: bool = False) -> None:
@@ -504,6 +523,7 @@ def _push(inst: core.Instance, projects: list[core.Project], quiet: bool, again:
             _synced(team, rel, core.read(local))
         elif what == "conflict":
             conflicts.append(rel)
+            CONFLICTS.append(local)
             if core.EPHEMERAL and not team and key:   # the sandbox dies with this copy: keep it in the state
                 side = rel + WEB_SIDE
                 core.write(os.path.join(core.STATE, *side.split("/")), core.read(local))
@@ -617,6 +637,7 @@ def _pull(inst: core.Instance, project_list: list[core.Project], quiet: bool) ->
             sync[rel + "#conflict"] = sh
             say(f"conflict: kept {local}, the stored copy is in {target}")
             conflicts += 1
+            CONFLICTS.append(local)
             got.append((local, "conflict"))
     core.save_sync(sync)
     if not quiet or written or conflicts:

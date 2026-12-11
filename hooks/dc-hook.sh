@@ -168,6 +168,14 @@ $prev_boot"; fi
     # into DC_STATUS, not stdout: handoff.sh start puts it in its JSON (stdout must stay valid JSON)
     [ -n "$prev" ] && warn="$warn
 devcloud: last sync failed ($prev); full text in ~/.claude/dc-sync-error"
+    # files the pull/push left in conflict (devcloud/claude.py writes the list)
+    CF="$HOME/.claude/dc-sync-conflicts"
+    if [ -s "$CF" ]; then
+      cn=$(grep -c . "$CF"); cl=$(sed -n '1,3p' "$CF" | paste -sd, - | sed 's/,/, /g')
+      [ "$cn" -gt 3 ] && cl="$cl, ..."
+      warn="$warn
+devcloud: $cn file(s) in sync conflict, not stored until resolved: $cl; merge each <file>.dc-remote into the file, delete the .dc-remote, the next push stores it"
+    fi
     [ -n "$warn" ] && DC_STATUS="${DC_STATUS:+$DC_STATUS
 }${warn#?}" && export DC_STATUS
     if [ -f "$H" ]; then printf '%s' "$input" | sh "$H" start

@@ -759,6 +759,38 @@ class Claude(unittest.TestCase):
             core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_conflicts_note(self):
+        # push and pull list the files stuck in conflict in ~/.claude/dc-sync-conflicts; a clean run removes it
+        import shutil, tempfile
+        tmp = tempfile.mkdtemp()
+        saved = (core.INSTANCE, core.STATE, core.KEY, core.SYNC)
+        try:
+            inst, p, mem = self._personal(tmp)
+            core.use(inst)
+            rel = "claude/memory/P/n.md"
+            local = os.path.join(mem, "n.md")
+            note = os.path.join(tmp, ".claude", "dc-sync-conflicts")
+            def run(fn):
+                def each(f, quiet):
+                    self._run(lambda i, ps, q: f(i, ps, q), tmp, inst, p)
+                with unittest.mock.patch.object(claude, "_each", each), \
+                        unittest.mock.patch.object(core, "home", return_value=tmp), \
+                        unittest.mock.patch("devcloud.hooks.write_root"):
+                    fn(True)
+            for fn in (claude.push, claude.pull):
+                core.write(local, b"mine")
+                core.write(os.path.join(core.STATE, *rel.split("/")), b"theirs")
+                core.save_sync({rel: core.sha(b"base"), rel + "#path": claude._norm(local)})
+                run(fn)
+                self.assertEqual(core.read(note).decode().split(), [local])
+                core.write(os.path.join(core.STATE, *rel.split("/")), b"mine")
+                core.save_sync({rel: core.sha(b"mine"), rel + "#path": claude._norm(local)})
+                run(fn)
+                self.assertFalse(os.path.exists(note))
+        finally:
+            core.INSTANCE, core.STATE, core.KEY, core.SYNC = saved
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_side_file_notices(self):
         # a normal conflict does not overwrite a .dc-remote holding a sandbox's copy; a side copy
         # with no local file is announced once per stored version
