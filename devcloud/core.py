@@ -610,7 +610,7 @@ class Instance:
         self.dir = d
         self.state = os.path.join(d, "state")
         self.key = os.path.join(d, "age-key.txt")
-        self.sync = os.path.join(d, "sync.json") if team else SYNC
+        self.sync = os.path.join(d, "sync.json") if team or base else SYNC   # base: a test's own dir
         self.lock = os.path.join(d, "state.lock")
         self.repo = f"{team}/devcloud-state" if team else ""
         # the environment variables that stand in for the key file and the state repo's token
